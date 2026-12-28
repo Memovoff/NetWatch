@@ -160,8 +160,8 @@ python -m pip_audit -r requirements.txt
 python -m pytest --cov --cov-report=term-missing
 ```
 
-Status after the 1.0.0 post-release fixes (Windows 11 x64, Python 3.12.10): **227 tests passing**,
-~**88%** line coverage; Ruff and mypy (strict, 65 files) clean; Bandit clean; no known
+Status after the 1.0.0 post-release fixes (Windows 11 x64, Python 3.12.10): **228 tests passing**,
+~**89%** line coverage; Ruff and mypy (strict, 65 files) clean; Bandit clean; no known
 vulnerabilities reported by pip-audit for runtime requirements; the PyInstaller build and launch
 smoke test passed. Network tests use isolated probe doubles and never contact real networks. Added
 tests cover the transparent proxy/VPN guard, ARP-table candidates and `SendARP`, and adaptive

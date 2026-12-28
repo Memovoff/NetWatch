@@ -1178,6 +1178,43 @@ def test_device_detail_shows_proxy_warning_without_open_services(ui_context_fact
     window.close()
 
 
+def test_device_detail_pending_spinner_survives_rerender(ui_context_factory, qtbot) -> None:
+    from services.diagnostics_service import DeviceDiagnosticsOutcome
+    from ui.components.state_view import Spinner
+
+    ctx = ui_context_factory()
+    ids = _seed_devices(ctx)
+    window = _make_window(ctx, qtbot)
+    window.navigate_to("devices", ids["printer"])
+    qtbot.wait(120)
+    detail = window.pages["devices"].detail
+    # Имитируем ожидание результата диагностики: в области диагностики появляется спиннер.
+    detail._diag_pending_id = ids["printer"]
+    detail._render_diag()
+    qtbot.wait(30)
+    assert detail.findChildren(Spinner)
+    detail._on_diag_finished(
+        DeviceDiagnosticsOutcome(
+            device_id=ids["printer"],
+            checked_at=utcnow(),
+            ping=ProbeResult(False, None, "icmp"),
+            tcp_reachable=False,
+            reachable=False,
+            response_time_ms=None,
+            check_method="icmp",
+            open_services=(),
+            reverse_hostname=None,
+        )
+    )
+    qtbot.wait(50)  # даём Qt обработать deleteLater временного спиннера
+    # Повторная отрисовка панели (например, при обновлении каталога) не должна падать.
+    detail._populate()
+    qtbot.wait(30)
+    assert detail._diag_pending_id is None
+    assert detail.rows["ip"].value_label.text() == "192.168.10.20"
+    window.close()
+
+
 def test_wrapping_label_recomputes_height_for_width(qapp) -> None:
     from ui.components.common import WrappingLabel
 

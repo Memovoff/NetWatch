@@ -262,8 +262,6 @@ class DeviceDetailPanel(QFrame):
         content_layout.addLayout(self.history_layout)
         content_layout.addStretch(1)
 
-        self._diag_spinner = Spinner(18)
-        self._diag_spinner.setVisible(False)
         context.diagnostics.device_finished.connect(self._on_diag_finished)
         context.diagnostics.device_failed.connect(self._on_diag_failed)
         context.diagnostics.busy_changed.connect(self._on_diag_busy)
@@ -279,7 +277,6 @@ class DeviceDetailPanel(QFrame):
         self._tokens = tokens
         self._apply_icons()
         self.status_pill.set_tokens(tokens)
-        self._diag_spinner.set_tokens(tokens)
         if self._device is not None:
             self._populate(preserve_edit=True)
         self._render_diag()
@@ -486,16 +483,19 @@ class DeviceDetailPanel(QFrame):
             return
         tokens = self._tokens
         if self._diag_pending_id == device.id:
-            self._diag_spinner.setVisible(True)
-            self._diag_spinner.start()
-            row = QHBoxLayout()
+            # Спиннер создаётся внутри очищаемой области: переиспользуемый виджет здесь
+            # удалялся бы вместе с layout и при следующей отрисовке был бы уже недействителен.
+            pending_row = QWidget()
+            row = QHBoxLayout(pending_row)
+            row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(8)
-            row.addWidget(self._diag_spinner)
+            spinner = Spinner(18, pending_row)
+            spinner.set_tokens(tokens)
+            spinner.start()
+            row.addWidget(spinner)
             row.addWidget(make_label("Выполняется проверка устройства…", "secondary"), 1)
-            self.diag_layout.addLayout(row)
+            self.diag_layout.addWidget(pending_row)
             return
-        self._diag_spinner.stop()
-        self._diag_spinner.setVisible(False)
         error = self._diag_errors.get(device.id)
         if error:
             label = WrappingLabel(error, "secondary")
