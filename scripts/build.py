@@ -4,6 +4,7 @@
     python scripts/build.py                # сборка onedir в dist/NetWatch
     python scripts/build.py --smoke-test   # сборка и проверка запуска exe
     python scripts/build.py --archive      # дополнительно zip-архив для релиза
+    python scripts/build.py --installer    # дополнительно установщик Inno Setup
 """
 
 from __future__ import annotations
@@ -155,10 +156,51 @@ def make_archive() -> Path:
     return archive
 
 
+def _find_iscc() -> Path:
+    candidates: list[Path] = []
+    env_path = os.environ.get("INNO_SETUP_ISCC")
+    if env_path:
+        candidates.append(Path(env_path))
+    which = shutil.which("ISCC.exe") or shutil.which("iscc")
+    if which:
+        candidates.append(Path(which))
+    for base in (
+        os.environ.get("LOCALAPPDATA"),
+        os.environ.get("PROGRAMFILES(X86)"),
+        os.environ.get("PROGRAMFILES"),
+    ):
+        if base:
+            candidates.append(Path(base) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+            candidates.append(Path(base) / "Inno Setup 6" / "ISCC.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise RuntimeError(
+        "Не найден компилятор Inno Setup (ISCC.exe). Установите Inno Setup 6 "
+        "или задайте переменную INNO_SETUP_ISCC."
+    )
+
+
+def make_installer() -> Path:
+    if not EXE_PATH.exists():
+        raise RuntimeError(f"Нет собранного приложения для установщика: {EXE_PATH}")
+    iscc = _find_iscc()
+    script = ROOT / "scripts" / "installer.iss"
+    output = DIST_DIR / f"{APP_NAME}-Setup-{APP_VERSION}.exe"
+    output.unlink(missing_ok=True)
+    print(f"Сборка установщика Inno Setup: {iscc} {script}")
+    subprocess.run([str(iscc), str(script)], cwd=ROOT, check=True)
+    if not output.exists():
+        raise RuntimeError(f"Установщик не создан: {output}")
+    print(f"Установщик готов: {output} ({output.stat().st_size / (1024 * 1024):.1f} МБ)")
+    return output
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Сборка Windows-версии NetWatch")
     parser.add_argument("--smoke-test", action="store_true", help="Проверить запуск собранного exe")
     parser.add_argument("--archive", action="store_true", help="Создать zip-архив релиза")
+    parser.add_argument("--installer", action="store_true", help="Создать установщик Inno Setup")
     parser.add_argument("--skip-build", action="store_true", help="Не пересобирать, использовать dist")
     args = parser.parse_args(argv)
     try:
@@ -167,6 +209,8 @@ def main(argv: list[str] | None = None) -> int:
             smoke_test(executable)
         if args.archive:
             make_archive()
+        if args.installer:
+            make_installer()
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"Ошибка сборки: {exc}", file=sys.stderr)
         return 1

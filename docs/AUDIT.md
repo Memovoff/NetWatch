@@ -274,7 +274,7 @@ ARP-режима.
 | Статическая безопасность | `python -m bandit -q -c pyproject.toml -r app core database models services ui main.py scripts` | 0 находок |
 | Зависимости | `python -m pip_audit -r requirements.txt` | Известных уязвимостей не найдено |
 | Тесты | `python -m pytest --cov --cov-report=term-missing` | 228 пройдено, 0 провалено; покрытие 89% |
-| Сборка | `python scripts/build.py --smoke-test --archive` | Успешно; `dist/NetWatch/NetWatch.exe`, zip 75,1 МБ; smoke-тест пройден |
+| Сборка | `python scripts/build.py --smoke-test --archive --installer` | Успешно; `dist/NetWatch/NetWatch.exe`, zip 75,1 МБ, установщик Inno Setup `NetWatch-Setup-1.0.0.exe` 55,8 МБ; smoke-тест и тихая установка/запуск/удаление пройдены |
 | Реальное сканирование | Быстрый режим `/24` и расширенный `1–20` под прокси (см. 8.2) | Успешно; ложных TCP-устройств нет, ARP-кандидаты и защита работают |
 
 ### 8.4. Остаточные риски и ограничения повторной проверки

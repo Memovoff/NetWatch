@@ -137,13 +137,22 @@ directory with `NETWATCH_DATA_DIR`; other `AppConfig` fields use the `NETWATCH_`
 ## Windows build
 
 ```powershell
-python scripts/build.py --smoke-test --archive
+python scripts/build.py --smoke-test --archive --installer
 ```
 
-Artifacts:
+Release assets are published on the [Releases](https://github.com/Memovoff/NetWatch/releases) page:
+
+- `NetWatch-Setup-1.0.0.exe` — Windows x64 installer (recommended): per-user install without
+  administrator rights, Start Menu and optional desktop shortcuts, standard uninstaller; user data
+  in `%LOCALAPPDATA%\NetWatch` is preserved on uninstall;
+- `NetWatch-1.0.0-windows-x64.zip` — portable archive (unpack and run `NetWatch\NetWatch.exe`).
+
+Build outputs:
 
 - `dist/NetWatch/NetWatch.exe` — self-contained onedir build (no installed Python required);
-- `dist/NetWatch-1.0.0-windows-x64.zip` — release archive.
+- `dist/NetWatch-1.0.0-windows-x64.zip` — release archive;
+- `dist/NetWatch-Setup-1.0.0.exe` — Inno Setup installer (built from `scripts/installer.iss`; requires
+  Inno Setup 6 / `ISCC.exe`).
 
 The build script generates the icon, runs PyInstaller, bundles `resources/databases/oui.csv`, and runs
 a launch smoke test (process stays alive, database and log are created). Update the local OUI database
@@ -163,7 +172,8 @@ python -m pytest --cov --cov-report=term-missing
 Status after the 1.0.0 post-release fixes (Windows 11 x64, Python 3.12.10): **228 tests passing**,
 ~**89%** line coverage; Ruff and mypy (strict, 65 files) clean; Bandit clean; no known
 vulnerabilities reported by pip-audit for runtime requirements; the PyInstaller build and launch
-smoke test passed. Network tests use isolated probe doubles and never contact real networks. Added
+smoke test passed, and the `NetWatch-Setup-1.0.0.exe` installer (55.8 MB) was built and verified by
+a silent install → launch → uninstall cycle. Network tests use isolated probe doubles and never contact real networks. Added
 tests cover the transparent proxy/VPN guard, ARP-table candidates and `SendARP`, and adaptive
 layout/wrapping regressions. Measured on the development machine: registry interface discovery takes
 ~37 ms on the first call and ~0.01 ms cached (previously PowerShell `Get-NetIPConfiguration` took

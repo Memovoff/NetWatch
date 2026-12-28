@@ -176,7 +176,7 @@
 установить [Npcap](https://npcap.com/) (не входит в поставку; без него работает ICMP-режим).
 
 ```powershell
-git clone <URL-вашего-репозитория> NetWatch
+git clone https://github.com/Memovoff/NetWatch.git
 cd NetWatch
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -192,15 +192,23 @@ python main.py
 
 ## Готовая Windows-сборка
 
+Готовые файлы публикуются в [Releases](https://github.com/Memovoff/NetWatch/releases):
+
+- `NetWatch-Setup-1.0.0.exe` — установщик для Windows x64 (рекомендуется): установка для текущего
+  пользователя без прав администратора, ярлыки в меню «Пуск» и (опционально) на рабочем столе,
+  штатное удаление; данные в `%LOCALAPPDATA%\NetWatch` при удалении сохраняются;
+- `NetWatch-1.0.0-windows-x64.zip` — переносной архив (распаковать и запустить `NetWatch\NetWatch.exe`).
+
 В каталоге `dist` после сборки находятся:
 
 - `dist/NetWatch/NetWatch.exe` — распакованная onedir-сборка (запускается без установленного Python);
-- `dist/NetWatch-1.0.0-windows-x64.zip` — архив для распространения.
+- `dist/NetWatch-1.0.0-windows-x64.zip` — архив для распространения;
+- `dist/NetWatch-Setup-1.0.0.exe` — установщик Inno Setup (зависит от `scripts/installer.iss`).
 
-Пересобрать самостоятельно:
+Пересобрать самостоятельно (для установщика нужен установленный Inno Setup 6, `ISCC.exe`):
 
 ```powershell
-python scripts/build.py --smoke-test --archive
+python scripts/build.py --smoke-test --archive --installer
 ```
 
 Скрипт генерирует иконку (`scripts/make_icon.py`), запускает PyInstaller, добавляет ресурсы
@@ -230,8 +238,9 @@ python -m pytest --cov --cov-report=term-missing
   `0.0.0.0` точечно помечены `nosec` с пояснениями);
 - `pip-audit -r requirements.txt`: известных уязвимостей не найдено (Pillow входит только в
   dev-зависимости для генерации иконки и не попадает в сборку);
-- PyInstaller-сборка пересобрана, `scripts/build.py --smoke-test --archive` успешно проверяет
-  запуск exe;
+- PyInstaller-сборка пересобрана, `scripts/build.py --smoke-test --archive --installer` успешно
+  проверяет запуск exe и собирает установщик `NetWatch-Setup-1.0.0.exe` (55,8 МБ); установка,
+  запуск установленного приложения и удаление проверены в тихом режиме;
 - замеры на машине разработки: чтение параметров интерфейсов из реестра — ~37 мс при первом
   вызове и ~0,01 мс из кэша (ранее PowerShell `Get-NetIPConfiguration` занимал ~7,5 с и подвешивал
   интерфейс); время переключения страниц после прогрева — 8–65 мс; реальное быстрое сканирование
