@@ -1,0 +1,33 @@
+name: Предложение функции
+description: Идея улучшения NetWatch
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решает?
+      description: Опишите ситуацию, в которой текущего поведения недостаточно.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемое решение
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Рассмотренные альтернативы
+    validations:
+      required: false
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Ограничения проекта
+      options:
+        - label: Функция не требует подбора паролей, эксплуатации уязвимостей, скрытого сканирования или сбора содержимого трафика
+          required: true
+        - label: Функция может работать локально без передачи данных о сети сторонним серверам
+          required: true

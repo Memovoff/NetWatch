@@ -1,0 +1,71 @@
+name: Сообщение об ошибке
+description: Воспроизводимый дефект в работе NetWatch
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за сообщение! Не публикуйте здесь персональные данные, пароли и содержимое чужого трафика.
+        Вопросы безопасности отправляйте приватно согласно SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Версия NetWatch
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Версия Windows
+      placeholder: "Windows 11 23H2 x64"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Компонент
+      options:
+        - Сканер сети
+        - Устройства
+        - Топология
+        - Мониторинг
+        - Диагностика
+        - История
+        - Экспорт
+        - Настройки / темы
+        - Сборка / запуск
+        - Другое
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. Открыть…
+        2. Нажать…
+        3. Увидеть…
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Фактическое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Журнал и дополнительные сведения
+      description: Фрагмент `%LOCALAPPDATA%\NetWatch\logs\netwatch.log` без чувствительных данных, версия Npcap (если установлена).
+      render: text
+    validations:
+      required: false

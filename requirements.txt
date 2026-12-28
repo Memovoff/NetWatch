@@ -1,0 +1,9 @@
+# NetWatch runtime dependencies — зафиксированные версии.
+# Python 3.12+
+PySide6==6.12.1
+SQLAlchemy==2.1.10
+scapy==2.8.0
+psutil==7.2.2
+pyqtgraph==0.14.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
