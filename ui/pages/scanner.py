@@ -7,15 +7,19 @@ import logging
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QBoxLayout,
     QComboBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -33,6 +37,7 @@ from ui.components.banner import Banner
 from ui.components.common import (
     InfoRow,
     PageHeader,
+    WrappingLabel,
     make_card,
     make_divider,
     make_label,
@@ -51,6 +56,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _METHOD_LABELS = {"arp": "ARP", "icmp": "ICMP", "tcp": "TCP"}
+_STACK_BREAKPOINT = 900
 
 
 class ScannerPage(QWidget):
@@ -72,9 +78,20 @@ class ScannerPage(QWidget):
         self._outcome: ScanOutcome | None = None
         self._last_progress: ScanProgress | None = None
 
+        self._narrow = False
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 24)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.page_scroll = QScrollArea()
+        self.page_scroll.setWidgetResizable(True)
+        self.page_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        page_content = QWidget()
+        body = QVBoxLayout(page_content)
+        body.setContentsMargins(28, 22, 28, 24)
+        body.setSpacing(12)
+        self.page_scroll.setWidget(page_content)
+        root.addWidget(self.page_scroll)
 
         self.header = PageHeader(
             "Сканер сети",
@@ -84,19 +101,21 @@ class ScannerPage(QWidget):
         self.detect_button = QPushButton("Определить сеть")
         self.detect_button.setProperty("variant", "secondary")
         self.detect_button.setIconSize(QSize(15, 15))
+        self.detect_button.setMinimumHeight(36)
         self.detect_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.detect_button.clicked.connect(self._on_detect_clicked)
         self.header.add_action(self.detect_button)
-        root.addWidget(self.header)
+        body.addWidget(self.header)
 
         self.page_banner = Banner("info", "", tokens=self._tokens)
-        root.addWidget(self.page_banner)
+        body.addWidget(self.page_banner)
 
-        setup_row = QHBoxLayout()
-        setup_row.setSpacing(14)
+        self.setup_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.setup_row.setSpacing(14)
 
         # --- Параметры подключения
         self.connection_card = make_card()
+        self.connection_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         connection_layout = QVBoxLayout(self.connection_card)
         connection_layout.setContentsMargins(18, 16, 18, 16)
         connection_layout.setSpacing(8)
@@ -109,7 +128,7 @@ class ScannerPage(QWidget):
         interface_caption = make_label("Сетевой интерфейс", "fieldLabel")
         connection_layout.addWidget(interface_caption)
         self.interface_combo = QComboBox()
-        self.interface_combo.setMinimumHeight(34)
+        self.interface_combo.setMinimumHeight(36)
         self.interface_combo.currentIndexChanged.connect(self._on_interface_changed)
         connection_layout.addWidget(self.interface_combo)
         connection_layout.addSpacing(2)
@@ -124,10 +143,11 @@ class ScannerPage(QWidget):
         for row in self.connection_rows.values():
             connection_layout.addWidget(row)
         connection_layout.addStretch(1)
-        setup_row.addWidget(self.connection_card, 1)
+        self.setup_row.addWidget(self.connection_card, 1)
 
         # --- Параметры сканирования
         self.setup_card = make_card()
+        self.setup_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         setup_layout = QVBoxLayout(self.setup_card)
         setup_layout.setContentsMargins(18, 16, 18, 16)
         setup_layout.setSpacing(8)
@@ -153,41 +173,42 @@ class ScannerPage(QWidget):
         range_header.addWidget(make_label("Диапазон сканирования", "fieldLabel"), 1)
         self.auto_range_button = QPushButton("Диапазон сети")
         self.auto_range_button.setProperty("variant", "ghost")
+        self.auto_range_button.setMinimumHeight(32)
         self.auto_range_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.auto_range_button.setToolTip("Подставить подсеть выбранного интерфейса")
         self.auto_range_button.clicked.connect(self._use_network_range)
         range_header.addWidget(self.auto_range_button)
         setup_layout.addLayout(range_header)
         self.range_edit = QLineEdit()
+        self.range_edit.setMinimumHeight(36)
         self.range_edit.setPlaceholderText("Например, 192.168.1.0/24 или 192.168.1.10-192.168.1.50")
         self.range_edit.setClearButtonEnabled(False)
         self.range_edit.textChanged.connect(self._validate_range)
         setup_layout.addWidget(self.range_edit)
-        self.range_hint = make_label("", "caption")
-        self.range_hint.setWordWrap(True)
+        self.range_hint = WrappingLabel("", "caption")
         setup_layout.addWidget(self.range_hint)
-        self.range_warning = make_label("", "caption")
-        self.range_warning.setWordWrap(True)
+        self.range_warning = WrappingLabel("", "caption")
         setup_layout.addWidget(self.range_warning)
         setup_layout.addStretch(1)
 
         start_row = QHBoxLayout()
         start_row.setSpacing(8)
-        limit_note = make_label("", "tertiary")
-        limit_note.setText(
-            f"Ограничение: до {self._context.config.scan_max_hosts} адресов за одно сканирование."
+        limit_note = WrappingLabel(
+            f"Ограничение: до {self._context.config.scan_max_hosts} адресов за одно сканирование.",
+            "tertiary",
         )
         start_row.addWidget(limit_note, 1)
         self.start_button = QPushButton("Начать сканирование")
         self.start_button.setProperty("variant", "primary")
         self.start_button.setIconSize(QSize(15, 15))
+        self.start_button.setMinimumHeight(36)
         self.start_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.start_button.clicked.connect(self._on_start_clicked)
-        start_row.addWidget(self.start_button)
+        start_row.addWidget(self.start_button, 0, Qt.AlignmentFlag.AlignVCenter)
         setup_layout.addSpacing(2)
         setup_layout.addLayout(start_row)
-        setup_row.addWidget(self.setup_card, 1)
-        root.addLayout(setup_row)
+        self.setup_row.addWidget(self.setup_card, 1)
+        body.addLayout(self.setup_row)
 
         # --- Прогресс и итог
         self.progress_card = make_card()
@@ -203,6 +224,7 @@ class ScannerPage(QWidget):
         self.stop_button = QPushButton("Остановить")
         self.stop_button.setProperty("variant", "danger")
         self.stop_button.setIconSize(QSize(14, 14))
+        self.stop_button.setMinimumHeight(34)
         self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_button.clicked.connect(self._on_stop_clicked)
         top_row.addWidget(self.stop_button)
@@ -226,7 +248,7 @@ class ScannerPage(QWidget):
         self.scan_warning_banner = Banner("warning", "", tokens=self._tokens)
         progress_layout.addWidget(self.scan_warning_banner)
         self.progress_card.setVisible(False)
-        root.addWidget(self.progress_card)
+        body.addWidget(self.progress_card)
 
         # --- Результаты
         self.results_card = make_card()
@@ -275,8 +297,10 @@ class ScannerPage(QWidget):
         self.results_state.action_clicked.connect(self._on_results_state_action)
         self.results_stack.addWidget(self.results_table)
         self.results_stack.addWidget(self.results_state)
+        self.results_stack.setMinimumHeight(220)
         results_layout.addWidget(self.results_stack, 1)
-        root.addWidget(self.results_card, 1)
+        self.results_card.setMinimumHeight(280)
+        body.addWidget(self.results_card, 1)
 
         self._scan_request = None
         self._banner_timer = QTimer(self)
@@ -314,6 +338,24 @@ class ScannerPage(QWidget):
             self.arp_badge.setStyleSheet(f"color: {tokens.warning}; font-size: 12px; font-weight: 600;")
 
     # --------------------------------------------------------------- lifecycle
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_layout(event.size().width())
+
+    def _apply_responsive_layout(self, width: int) -> None:
+        narrow = width < _STACK_BREAKPOINT
+        if narrow == self._narrow:
+            return
+        self._narrow = narrow
+        if narrow:
+            self.setup_row.setDirection(QBoxLayout.Direction.TopToBottom)
+            self.setup_row.setStretch(0, 0)
+            self.setup_row.setStretch(1, 0)
+        else:
+            self.setup_row.setDirection(QBoxLayout.Direction.LeftToRight)
+            self.setup_row.setStretch(0, 1)
+            self.setup_row.setStretch(1, 1)
+
     def on_show(self) -> None:
         if self._scanning:
             return
@@ -525,12 +567,13 @@ class ScannerPage(QWidget):
             if request.mode == ScanMode.FAST:
                 warnings.append(
                     "Npcap не обнаружен: вместо ARP-запросов будет выполнено ICMP-обнаружение "
-                    "с чтением системной ARP-таблицы."
+                    "и точечная проверка кандидатов из системной ARP-таблицы (устройства, "
+                    "не отвечающие на ICMP, тоже могут быть найдены)."
                 )
             else:
                 warnings.append(
                     "Npcap не обнаружен: ARP-опрос будет пропущен, обнаружение выполняется "
-                    "через ICMP и ограниченные TCP-проверки."
+                    "через ICMP, ограниченные TCP-проверки и системную ARP-таблицу."
                 )
         return warnings
 

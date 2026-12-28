@@ -120,14 +120,14 @@ class HistoryPage(QWidget):
         self.period_combo = QComboBox()
         for key, label in PERIODS.items():
             self.period_combo.addItem(label, key)
-        self.period_combo.setMinimumWidth(150)
+        self.period_combo.setMinimumWidth(130)
         self.period_combo.setAccessibleName("Период")
         self.period_combo.currentIndexChanged.connect(self._on_filter_changed)
         toolbar_layout.addWidget(self.period_combo)
 
         self.device_combo = QComboBox()
         self.device_combo.addItem("Все устройства", None)
-        self.device_combo.setMinimumWidth(170)
+        self.device_combo.setMinimumWidth(150)
         self.device_combo.setAccessibleName("Устройство")
         self.device_combo.currentIndexChanged.connect(self._on_filter_changed)
         toolbar_layout.addWidget(self.device_combo)
@@ -136,13 +136,13 @@ class HistoryPage(QWidget):
         self.event_type_combo.addItem("Все типы событий", None)
         for key, label in EVENT_GROUPS.items():
             self.event_type_combo.addItem(label, key)
-        self.event_type_combo.setMinimumWidth(190)
+        self.event_type_combo.setMinimumWidth(170)
         self.event_type_combo.setAccessibleName("Тип события")
         self.event_type_combo.currentIndexChanged.connect(self._on_filter_changed)
         toolbar_layout.addWidget(self.event_type_combo)
 
         self.status_combo = QComboBox()
-        self.status_combo.setMinimumWidth(150)
+        self.status_combo.setMinimumWidth(140)
         self.status_combo.setAccessibleName("Статус")
         self.status_combo.currentIndexChanged.connect(self._on_filter_changed)
         toolbar_layout.addWidget(self.status_combo)
@@ -180,10 +180,6 @@ class HistoryPage(QWidget):
         card_layout.addWidget(self.stack, 1)
         root.addWidget(self.card, 1)
 
-        self._load_timer = QTimer(self)
-        self._load_timer.setSingleShot(True)
-        self._load_timer.setInterval(20)
-        self._load_timer.timeout.connect(self._load_data)
         self._banner_timer = QTimer(self)
         self._banner_timer.setSingleShot(True)
         self._banner_timer.timeout.connect(self.banner.hide)
@@ -205,24 +201,25 @@ class HistoryPage(QWidget):
         self.state_view.set_tokens(tokens)
         self.table.viewport().update()
         if self._loaded and not self._loading:
-            self._reload_with_loading()
+            self._load_data()
 
     # --------------------------------------------------------------- lifecycle
     def on_show(self) -> None:
         if not self._loaded:
             self._loaded = True
-            self._reload_with_loading()
+            self._begin_loading()
+            self._load_data()
         elif not self._loading:
-            self._reload_with_loading()
+            # Повторный вход на страницу обновляет данные без мигания экраном загрузки.
+            self._load_data()
 
     def _on_history_changed(self) -> None:
         if self._loaded and not self._loading:
-            self._begin_loading()
-            self._load_timer.start()
+            self._load_data()
 
     def _reload_with_loading(self) -> None:
         self._begin_loading()
-        self._load_timer.start()
+        self._load_data()
 
     def _begin_loading(self) -> None:
         self._loading = True
@@ -256,12 +253,12 @@ class HistoryPage(QWidget):
         self._tab = value
         self._configure_filters_for_tab()
         if self._loaded:
-            self._reload_with_loading()
+            self._load_data()
 
     def _on_filter_changed(self, *_args: object) -> None:
         self._update_reset_button()
         if self._loaded:
-            self._reload_with_loading()
+            self._load_data()
 
     def _filters_active(self) -> bool:
         if (self.period_combo.currentData() or "all") != "all":
@@ -282,7 +279,7 @@ class HistoryPage(QWidget):
             combo.blockSignals(False)
         self._update_reset_button()
         if self._loaded:
-            self._reload_with_loading()
+            self._load_data()
 
     def _update_device_combo(self, devices: list[Device]) -> None:
         current = self.device_combo.currentData()
@@ -550,7 +547,7 @@ class HistoryPage(QWidget):
         elif self._empty_action == "diagnostics":
             self.navigate.emit("diagnostics", None)
         else:
-            self._reload_with_loading()
+            self._load_data()
 
     def _on_clear_clicked(self) -> None:
         accepted = confirm(
@@ -576,7 +573,7 @@ class HistoryPage(QWidget):
             return
         total = sum(counts.values())
         self._show_banner("success", f"История очищена. Удалено записей: {total}.")
-        self._reload_with_loading()
+        self._load_data()
 
     def _show_banner(self, kind: str, text: str) -> None:
         self._banner_timer.stop()

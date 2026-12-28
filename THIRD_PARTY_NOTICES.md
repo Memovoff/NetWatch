@@ -14,7 +14,8 @@ NetWatch распространяется по лицензии MIT (см. [LICE
 | [Pydantic / pydantic-settings](https://docs.pydantic.dev/) | Конфигурация и валидация | MIT |
 | [NumPy](https://numpy.org/) | Транзитивная зависимость PyQtGraph | BSD-3-Clause |
 | [Npcap](https://npcap.com/) (не поставляется) | L2-доступ для Scapy на Windows | Собственная лицензия Npcap |
-| [Pillow](https://python-pillow.org/) | Только этап сборки: генерация иконки | MIT-CMU |
+| Системные API Windows: реестр (`winreg`), IP Helper (`iphlpapi.SendARP`), `ping.exe`, `arp.exe` | Чтение параметров интерфейсов, подтверждение ARP-кандидатов, ICMP/ARP-проверки | Входят в состав Windows |
+| [Pillow](https://python-pillow.org/) | Только этап сборки: генерация иконки (dev-зависимость, в сборку не входит — `PIL` исключён из PyInstaller) | MIT-CMU |
 | [PyInstaller](https://pyinstaller.org/) | Только этап сборки: Windows exe | GPLv2 с исключением для сборок |
 | [pytest](https://pytest.org/), [Ruff](https://docs.astral.sh/ruff/), [mypy](https://mypy-lang.org/), [Bandit](https://bandit.readthedocs.io/), [pip-audit](https://github.com/pypa/pip-audit) | Инструменты разработки и аудита | Не входят в дистрибутив |
 

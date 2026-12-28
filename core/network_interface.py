@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import re
 import socket
-import subprocess  # nosec B404
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,20 +19,18 @@ from core.validators import normalize_mac, validate_ipv4
 from models.network import NetworkInterfaceInfo
 
 _IS_WINDOWS = sys.platform == "win32"
-_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-_PS_CONFIG_SCRIPT = (
-    "$ErrorActionPreference='SilentlyContinue';"
-    "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
-    "$items = @(Get-NetIPConfiguration -All | ForEach-Object {"
-    "[pscustomobject]@{"
-    "ipv4=@($_.IPv4Address | ForEach-Object { $_.IPAddress });"
-    "gateway=@($_.IPv4DefaultGateway | ForEach-Object { $_.NextHop });"
-    "dns=@($_.DNSServer | ForEach-Object { $_.ServerAddresses } | "
-    "Where-Object { $_ -match '^\\d{1,3}(\\.\\d{1,3}){3}$' });"
-    "description=[string]$_.InterfaceDescription"
-    "}});"
-    "ConvertTo-Json -InputObject $items -Depth 5 -Compress"
+_REGISTRY_INTERFACES = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+_REGISTRY_CONNECTIONS = (
+    r"SYSTEM\CurrentControlSet\Control\Network"
+    r"\{4D36E972-E325-11CE-BFC1-08002BE10318}"
+)
+_REGISTRY_VALUE_NAMES = (
+    "DhcpIPAddress",
+    "IPAddress",
+    "DhcpDefaultGateway",
+    "DefaultGateway",
+    "DhcpNameServer",
+    "NameServer",
 )
 
 _VIRTUAL_WORDS = {
@@ -76,90 +72,118 @@ class AdapterConfig:
     description: str = ""
 
 
-def _clean_optional_ipv4(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        ip = validate_ipv4(value)
-    except ValueError:
-        return None
-    # Это сравнение строки с адресом «без шлюза», а не привязка сокета.
-    return None if ip == "0.0.0.0" else ip  # noqa: S104  # nosec B104
+def _as_values(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if item is not None]
+    return []
 
 
-def parse_windows_adapter_json(payload: str) -> dict[str, AdapterConfig]:
-    """Разбирает JSON от Get-NetIPConfiguration и индексирует конфигурацию по IPv4."""
-    text = payload.strip().lstrip("\ufeff")
-    if not text:
-        return {}
-    try:
-        raw = json.loads(text)
-    except json.JSONDecodeError:
-        return {}
-    entries = raw if isinstance(raw, list) else [raw]
-    configs: dict[str, AdapterConfig] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        raw_ipv4 = entry.get("ipv4") or []
-        if isinstance(raw_ipv4, str):
-            raw_ipv4 = [raw_ipv4]
-        raw_gateway = entry.get("gateway") or []
-        if isinstance(raw_gateway, str):
-            raw_gateway = [raw_gateway]
-        raw_dns = entry.get("dns") or []
-        if isinstance(raw_dns, str):
-            raw_dns = [raw_dns]
-        gateway: str | None = None
-        for candidate in raw_gateway:
-            gateway = _clean_optional_ipv4(candidate)
-            if gateway:
-                break
-        dns_servers: list[str] = []
-        for candidate in raw_dns:
-            cleaned = _clean_optional_ipv4(candidate)
-            if cleaned and cleaned not in dns_servers:
-                dns_servers.append(cleaned)
-        description = str(entry.get("description") or "").strip()
-        for candidate in raw_ipv4:
-            if not isinstance(candidate, str):
+def _parse_ip_list(value: object) -> list[str]:
+    """Разбирает строку/мультистроку реестра с IPv4-адресами (через запятую или пробел)."""
+    result: list[str] = []
+    for item in _as_values(value):
+        for token in re.split(r"[\s,;]+", item.strip()):
+            if not token:
                 continue
             try:
-                ip = validate_ipv4(candidate)
+                ip = validate_ipv4(token)
             except ValueError:
                 continue
-            configs[ip] = AdapterConfig(
-                gateway=gateway, dns_servers=tuple(dns_servers), description=description
-            )
+            # Сравнение со значением из реестра, а не привязка сокета к интерфейсу.
+            if ip == "0.0.0.0" or ip in result:  # noqa: S104  # nosec B104
+                continue
+            result.append(ip)
+    return result
+
+
+def _first_nonempty(values: Mapping[str, object], names: tuple[str, ...]) -> object:
+    for name in names:
+        parsed = _parse_ip_list(values.get(name))
+        if parsed:
+            return parsed[0] if name.endswith("IPAddress") else parsed
+    return []
+
+
+def parse_registry_values(values: Mapping[str, object], description: str = "") -> dict[str, AdapterConfig]:
+    """Преобразует значения ветки реестра TCP/IP для одного интерфейса в конфигурацию.
+
+    Для DHCP-адресации Windows хранит актуальные значения в Dhcp*-параметрах, для статической —
+    в IPAddress/DefaultGateway/NameServer. Поддерживаются оба варианта.
+    """
+    dhcp_ip = _parse_ip_list(values.get("DhcpIPAddress"))
+    static_ips = _parse_ip_list(values.get("IPAddress"))
+    addresses = dhcp_ip or static_ips
+    gateways = _parse_ip_list(values.get("DhcpDefaultGateway")) or _parse_ip_list(
+        values.get("DefaultGateway")
+    )
+    dns_servers = _parse_ip_list(values.get("DhcpNameServer")) or _parse_ip_list(values.get("NameServer"))
+    if not addresses:
+        return {}
+    gateway = gateways[0] if gateways else None
+    configs: dict[str, AdapterConfig] = {}
+    for address in addresses:
+        configs[address] = AdapterConfig(
+            gateway=gateway,
+            dns_servers=tuple(dns_servers),
+            description=description,
+        )
+    return configs
+
+
+def _windows_connection_name(winreg_module: Any, interface_guid: str) -> str:
+    try:
+        key_path = rf"{_REGISTRY_CONNECTIONS}\{interface_guid}\Connection"
+        with winreg_module.OpenKey(winreg_module.HKEY_LOCAL_MACHINE, key_path) as key:
+            name, _kind = winreg_module.QueryValueEx(key, "Name")
+            return str(name).strip()
+    except OSError:
+        return ""
+
+
+def _load_windows_adapter_configs() -> dict[str, AdapterConfig]:
+    """Быстрое чтение параметров IPv4 из реестра Windows (без запуска PowerShell)."""
+    try:
+        import winreg
+    except ImportError:  # не Windows
+        return {}
+    configs: dict[str, AdapterConfig] = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _REGISTRY_INTERFACES) as root:
+            index = 0
+            while True:
+                try:
+                    interface_guid = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                values: dict[str, object] = {}
+                try:
+                    with winreg.OpenKey(root, interface_guid) as key:
+                        for value_name in _REGISTRY_VALUE_NAMES:
+                            try:
+                                values[value_name], _kind = winreg.QueryValueEx(key, value_name)
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+                description = _windows_connection_name(winreg, interface_guid)
+                configs.update(parse_registry_values(values, description))
+    except OSError:
+        return {}
     return configs
 
 
 def is_virtual_adapter(name: str, description: str) -> bool:
     text = f"{name} {description}".casefold()
-    if any(marker in text for marker in _VIRTUAL_SUBSTRINGS):
+    # Microsoft Wi-Fi Direct / WAN Miniport адаптеры получают имена вида «...* 1».
+    if "*" in name or any(marker in text for marker in _VIRTUAL_SUBSTRINGS):
         return True
     tokens = set(re.findall(r"[a-z0-9]+", text))
     return bool(tokens & _VIRTUAL_WORDS) or any(token.endswith("tunnel") for token in tokens)
-
-
-def _load_windows_adapter_configs() -> dict[str, AdapterConfig]:
-    powershell = "powershell.exe"
-    try:
-        # Команда фиксирована в коде; пользовательский ввод в неё не попадает.
-        completed = subprocess.run(  # noqa: S603  # nosec B603
-            [powershell, "-NoProfile", "-NonInteractive", "-Command", _PS_CONFIG_SCRIPT],
-            shell=False,
-            capture_output=True,
-            timeout=10.0,
-            check=False,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    if completed.returncode != 0:
-        return {}
-    output = completed.stdout.decode("utf-8", errors="replace")
-    return parse_windows_adapter_json(output)
 
 
 def _load_posix_adapter_configs() -> dict[str, AdapterConfig]:
@@ -221,7 +245,7 @@ class NetworkInterfaceProvider:
     def __init__(
         self,
         *,
-        cache_ttl: float = 5.0,
+        cache_ttl: float = 15.0,
         config_loader: Callable[[], dict[str, AdapterConfig]] | None = None,
         addrs_loader: Callable[[], dict[str, list[Any]]] | None = None,
         stats_loader: Callable[[], dict[str, Any]] | None = None,
@@ -252,7 +276,7 @@ class NetworkInterfaceProvider:
     def _discover(self) -> list[NetworkInterfaceInfo]:
         try:
             configs = self._config_loader()
-        except (OSError, subprocess.SubprocessError, ValueError):
+        except (OSError, ValueError):
             configs = {}
         try:
             addresses = self._addrs_loader()
@@ -313,5 +337,5 @@ __all__ = [
     "AdapterConfig",
     "NetworkInterfaceProvider",
     "is_virtual_adapter",
-    "parse_windows_adapter_json",
+    "parse_registry_values",
 ]

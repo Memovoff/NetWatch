@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QStyle,
@@ -87,6 +88,7 @@ _HEADERS = (
     "Обнаружено",
 )
 _STATUS_ORDER = {"online": 0, "unreachable": 1, "offline": 2, "unknown": 3}
+_DETAIL_NARROW_BREAKPOINT = 900
 
 
 class DeviceTableModel(QAbstractTableModel):
@@ -473,6 +475,7 @@ class DevicesPage(QWidget):
         self._all_devices: list[Device] = []
         self._device_by_id: dict[int, Device] = {}
         self._detail_visible = False
+        self._narrow = False
         self._export_worker: ExportWorker | None = None
         self._suppress_detail = False
         self._pending_select_id: int | None = None
@@ -519,46 +522,58 @@ class DevicesPage(QWidget):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(0)
 
+        # Панель поиска и фильтров в два ряда, чтобы не распирать ширину каталога
+        # при открытой панели устройства и на небольших экранах.
         toolbar = QWidget()
-        toolbar_layout = QHBoxLayout(toolbar)
-        toolbar_layout.setContentsMargins(14, 12, 14, 12)
+        toolbar_layout = QVBoxLayout(toolbar)
+        toolbar_layout.setContentsMargins(14, 10, 14, 10)
         toolbar_layout.setSpacing(8)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
         self.search_field = SearchField("Поиск по IP, MAC, имени, производителю…")
+        self.search_field.setMinimumHeight(36)
         self.search_field.textChanged.connect(self._on_filters_changed)
-        toolbar_layout.addWidget(self.search_field, 1)
+        search_row.addWidget(self.search_field, 1)
 
+        self.reset_filters_button = QPushButton()
+        self.reset_filters_button.setProperty("variant", "secondary")
+        self.reset_filters_button.setToolTip("Сбросить фильтры")
+        self.reset_filters_button.setFixedSize(36, 36)
+        self.reset_filters_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_filters_button.clicked.connect(self._reset_filters)
+        self.reset_filters_button.setEnabled(False)
+        search_row.addWidget(self.reset_filters_button)
+        toolbar_layout.addLayout(search_row)
+
+        filters_row = QHBoxLayout()
+        filters_row.setSpacing(8)
         self.status_filter = QComboBox()
         self.status_filter.addItem("Все устройства", "all")
         self.status_filter.addItem("Активные", "online")
         self.status_filter.addItem("Недоступные", "unavailable")
         self.status_filter.addItem("Новые", "new")
         self.status_filter.addItem("Избранные", "favorite")
-        self.status_filter.setMinimumWidth(138)
+        self.status_filter.setMinimumWidth(88)
+        self.status_filter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.status_filter.currentIndexChanged.connect(self._on_filters_changed)
-        toolbar_layout.addWidget(self.status_filter)
+        filters_row.addWidget(self.status_filter, 1)
 
         self.category_filter = QComboBox()
         self.category_filter.addItem("Все категории", "all")
         for device_type in DeviceType:
             self.category_filter.addItem(TYPE_LABELS[device_type.value], device_type.value)
-        self.category_filter.setMinimumWidth(150)
+        self.category_filter.setMinimumWidth(96)
+        self.category_filter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.category_filter.currentIndexChanged.connect(self._on_filters_changed)
-        toolbar_layout.addWidget(self.category_filter)
+        filters_row.addWidget(self.category_filter, 1)
 
         self.vendor_filter = QComboBox()
         self.vendor_filter.addItem("Все производители", "all")
-        self.vendor_filter.setMinimumWidth(160)
+        self.vendor_filter.setMinimumWidth(104)
+        self.vendor_filter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.vendor_filter.currentIndexChanged.connect(self._on_filters_changed)
-        toolbar_layout.addWidget(self.vendor_filter)
-
-        self.reset_filters_button = QPushButton()
-        self.reset_filters_button.setProperty("variant", "secondary")
-        self.reset_filters_button.setToolTip("Сбросить фильтры")
-        self.reset_filters_button.setFixedSize(34, 34)
-        self.reset_filters_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reset_filters_button.clicked.connect(self._reset_filters)
-        self.reset_filters_button.setEnabled(False)
-        toolbar_layout.addWidget(self.reset_filters_button)
+        filters_row.addWidget(self.vendor_filter, 1)
+        toolbar_layout.addLayout(filters_row)
 
         left_layout.addWidget(toolbar)
         left_layout.addWidget(make_divider())
@@ -614,6 +629,7 @@ class DevicesPage(QWidget):
         self.stack.addWidget(self.table)
         self.stack.addWidget(self.state_view)
         left_layout.addWidget(self.stack, 1)
+        self.left_card = left_card
         self.splitter.addWidget(left_card)
 
         self.detail = DeviceDetailPanel(context, self)
@@ -947,6 +963,7 @@ class DevicesPage(QWidget):
         self._detail_visible = True
         self.detail.setVisible(True)
         self.detail.set_device(device)
+        self._apply_responsive_layout()
         self._update_visible_columns()
 
     def _hide_detail_internal(self) -> None:
@@ -954,6 +971,7 @@ class DevicesPage(QWidget):
         self.detail.clear()
         self.detail.setVisible(False)
         self.detail.reset_edit_mode()
+        self._apply_responsive_layout()
         self._update_visible_columns()
 
     def _close_detail(self) -> None:
@@ -964,15 +982,42 @@ class DevicesPage(QWidget):
 
     def resizeEvent(self, event: object) -> None:
         super().resizeEvent(event)  # type: ignore[arg-type]
+        self._apply_responsive_layout()
         self._update_visible_columns()
+
+    def _apply_responsive_layout(self) -> None:
+        """На узком экране открытая панель устройства заменяет таблицу, а не сжимает её."""
+        if not hasattr(self, "splitter") or not hasattr(self, "detail"):
+            return
+        narrow = self.width() < _DETAIL_NARROW_BREAKPOINT
+        was_narrow = self._narrow
+        self._narrow = narrow
+        if narrow:
+            if self._detail_visible:
+                self.left_card.setVisible(False)
+                self.detail.setMaximumWidth(16777215)
+            else:
+                self.left_card.setVisible(True)
+                self.detail.setMaximumWidth(392)
+            return
+        self.left_card.setVisible(True)
+        self.detail.setMaximumWidth(392)
+        if self._detail_visible and (was_narrow or self.splitter.sizes()[0] < 100):
+            total = max(640, self.width() - 56 - self.splitter.handleWidth())
+            detail_width = 360
+            self.splitter.setSizes([max(320, total - detail_width), detail_width])
 
     def _update_visible_columns(self) -> None:
         if not hasattr(self, "table"):
             return
+        if self._narrow and self._detail_visible:
+            # Таблица скрыта: панель устройства занимает всю ширину страницы.
+            return
         estimated_width = self.width() - 56 - 24
         hidden: set[int] = set()
         if self._detail_visible:
-            estimated_width -= self.detail.width() + 12
+            detail_width = min(392, max(320, self.detail.width()))
+            estimated_width -= detail_width + 12
             # В подробной панели эти данные уже показаны, поэтому освобождаем место имени.
             hidden.update({COL_MAC, COL_VENDOR, COL_LAST_SEEN})
             if estimated_width < 560:

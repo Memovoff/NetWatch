@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from core.probes import SystemPingProbe, tcp_connect_once
+from core.probes import SystemPingProbe, tcp_connect_once, tcp_connections_are_intercepted
 from core.validators import normalize_domain, validate_ipv4, validate_port, validate_tcp_target
 from models.device import DiagnosticCheckType, DiagnosticStatus
 from models.scan_result import ProbeResult
@@ -44,6 +44,7 @@ class NetworkDiagnostics:
         ping_timeout: float = 0.8,
         tcp_timeout: float = 2.0,
         dns_timeout: float = 3.0,
+        proxy_detector: Callable[[], bool] | None = None,
     ) -> None:
         self._ping = ping_probe if ping_probe is not None else SystemPingProbe(ping_timeout)
         self._connector = connector
@@ -51,6 +52,27 @@ class NetworkDiagnostics:
         self._ping_timeout = ping_timeout
         self._tcp_timeout = tcp_timeout
         self._dns_timeout = dns_timeout
+        self._proxy_detector = proxy_detector or tcp_connections_are_intercepted
+
+    def _proxy_warning(self, *, check_type: str, target: str) -> DiagnosticResult | None:
+        if not self._proxy_detector():
+            return None
+        return DiagnosticResult(
+            check_type=check_type,
+            target=target,
+            status=DiagnosticStatus.WARNING.value,
+            duration_ms=0,
+            summary="TCP-проверка недоступна: трафик перехватывается прокси/VPN",
+            explanation=(
+                "Контрольное TCP-подключение к зарезервированному адресу 192.0.2.1 неожиданно "
+                "установилось. В такой среде TCP-соединения перехватываются прозрачным прокси "
+                "или VPN, поэтому результат не отражает доступность выбранного узла или порта."
+            ),
+            possible_cause=(
+                "Активен прозрачный прокси, VPN или туннель, перехватывающий TCP-трафик. "
+                "Отключите его для достоверной TCP-диагностики."
+            ),
+        )
 
     def probe_host(self, ip_address: str) -> ProbeResult:
         """Выполняет ICMP-проверку и возвращает сырой результат зонда."""
@@ -184,6 +206,9 @@ class NetworkDiagnostics:
                 explanation="Для активного интерфейса не указаны IPv4-адреса DNS-серверов.",
                 possible_cause="Параметры DNS не получены по DHCP или заданы вручную не полностью.",
             )
+        proxy_warning = self._proxy_warning(check_type=DiagnosticCheckType.DNS_SERVERS.value, target=target)
+        if proxy_warning is not None:
+            return proxy_warning
         started = time.perf_counter()
         available: list[str] = []
         unavailable: list[str] = []
@@ -307,6 +332,9 @@ class NetworkDiagnostics:
         cleaned_port = validate_port(port)
         display_target = f"{host.strip()}:{cleaned_port}"
         check_type = DiagnosticCheckType.TCP_CONNECT.value
+        proxy_warning = self._proxy_warning(check_type=check_type, target=display_target)
+        if proxy_warning is not None:
+            return proxy_warning
         ip = cleaned
         resolve_time = 0.0
         if kind == "domain":

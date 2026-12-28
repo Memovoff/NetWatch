@@ -432,6 +432,7 @@ def _monitor_deps(db, config, scanner, ping_probe, tcp_probe):
         "network_manager": manager,
         "ping_probe": ping_probe,
         "tcp_probe": tcp_probe,
+        "tcp_intercepted_check": lambda: False,
     }
 
 
@@ -617,6 +618,7 @@ def test_monitoring_service_timer_respects_enabled_interval_and_scan_lock(db, co
         scan_busy_check=lambda: lock["busy"],
         ping_probe=ping,  # type: ignore[arg-type]
         tcp_probe=tcp,  # type: ignore[arg-type]
+        tcp_intercepted_check=lambda: False,
     )
     try:
         assert service.is_enabled is False and service.is_busy is False
@@ -645,7 +647,13 @@ def test_monitoring_service_timer_respects_enabled_interval_and_scan_lock(db, co
 
 # ------------------------------------------------------------------- diagnostics
 def _diagnostics_service(
-    db, config, *, ping_reachable=None, connector_code=0, resolver_ips=("93.184.216.34",)
+    db,
+    config,
+    *,
+    ping_reachable=None,
+    connector_code=0,
+    resolver_ips=("93.184.216.34",),
+    proxy_detected: bool = False,
 ):
     events = EventManager()
     ping = FakePingProbe(ping_reachable or set(), rtt=2.5)
@@ -668,6 +676,7 @@ def _diagnostics_service(
         ping_timeout=config.diagnostics_timeout,
         tcp_timeout=config.tcp_connect_timeout,
         dns_timeout=config.dns_timeout,
+        proxy_detector=lambda: proxy_detected,
     )
     reverse = FakeHostnameResolver({"192.168.10.50": "printer.local"})
     tcp = FakeTcpProbe({"192.168.10.50"}, open_ports={"192.168.10.50": (80, 443, 9100)})
@@ -678,6 +687,7 @@ def _diagnostics_service(
         events=events,
         reverse_resolver=reverse,
         tcp_probe=tcp,  # type: ignore[arg-type]
+        proxy_detector=lambda: proxy_detected,
     )
     return service, events, ping, connector_calls, resolver_calls, reverse, tcp
 
@@ -841,3 +851,67 @@ def test_diagnostics_service_device_uses_tcp_when_icmp_fails(db, config, qapp, q
         assert device.status == DeviceStatus.UNREACHABLE.value and device.failed_checks == 1
     assert ping_probe.calls == [("192.168.10.51", 0.2)]  # type: ignore[attr-defined]
     assert service.shutdown(2000) is True and service2.shutdown(2000) is True
+
+
+def test_monitor_cycle_disables_tcp_when_transparent_proxy_detected(db, config) -> None:
+    with db.session() as session:
+        DeviceRepository(session).record_discovery(make_observation("192.168.10.5", "AA:BB:CC:DD:EE:05"))
+    ping = FakePingServiceProbe(set())
+    tcp = FakeServiceTcpProbe({"192.168.10.5"})
+    deps = _monitor_deps(db, config, FakeScanner(), ping, tcp)
+    deps["tcp_intercepted_check"] = lambda: True
+    result = run_monitor_cycle(**deps, cancel_event=threading.Event(), discovery_due=False)
+    assert tcp.calls == []  # TCP-пробы не выполняются при перехвате трафика
+    assert result.checked_count == 1 and result.online_count == 0
+    assert result.unreachable_count == 1
+    assert any("прокси/VPN" in warning for warning in result.warnings)
+    with db.session() as session:
+        device = DeviceRepository(session).get(1)
+        assert device.status == DeviceStatus.UNREACHABLE.value and device.check_method == "icmp"
+
+    # При живом ICMP устройство остаётся онлайн, даже когда TCP отключён.
+    ping.reachable.add("192.168.10.5")
+    result_online = run_monitor_cycle(**deps, cancel_event=threading.Event(), discovery_due=False)
+    assert result_online.online_count == 1 and tcp.calls == []
+
+
+def test_diagnostics_service_proxy_guard_skips_tcp_checks_and_device_ports(db, config, qapp, qtbot) -> None:
+    with db.session() as session:
+        device = (
+            DeviceRepository(session)
+            .record_discovery(make_observation("192.168.10.50", "AA:BB:CC:DD:EE:50"))
+            .device
+        )
+        device_id = device.id
+    service, _, _, connector_calls, resolver_calls, _, tcp = _diagnostics_service(
+        db, config, ping_reachable={"192.168.10.50"}, proxy_detected=True
+    )
+    # Обычная TCP-проверка возвращает предупреждение, не выполняя подключение.
+    with qtbot.waitSignal(service.checks_finished, timeout=4000) as tcp_blocker:
+        service.check_tcp("192.168.10.60", 443)
+    tcp_result = tcp_blocker.args[0].results[0]
+    assert tcp_result.status == DiagnosticStatus.WARNING.value
+    assert "прокси/VPN" in tcp_result.summary
+    # DNS-проверка серверов тоже не выполняет TCP к порту 53.
+    with qtbot.waitSignal(service.checks_finished, timeout=4000) as dns_blocker:
+        service.check_dns_servers(["192.168.10.1"])
+    assert dns_blocker.args[0].results[0].status == DiagnosticStatus.WARNING.value
+    assert connector_calls == [] and resolver_calls == []
+    # Диагностика устройства: ICMP работает, TCP-порты не проверяются и не показываются.
+    with qtbot.waitSignal(service.device_finished, timeout=5000) as device_blocker:
+        service.diagnose_device(device_id, "192.168.10.50")
+    outcome: DeviceDiagnosticsOutcome = device_blocker.args[0]
+    assert outcome.tcp_intercepted is True
+    assert outcome.ping.reachable is True and outcome.reachable is True
+    assert outcome.tcp_reachable is False and outcome.open_services == ()
+    assert outcome.check_method == "icmp" and tcp.calls == []
+    with db.session() as session:
+        runs = list(session.scalars(select(DiagnosticRun).order_by(DiagnosticRun.id)))
+        # Для устройства сохраняется только ICMP-результат — без фиктивных открытых портов.
+        assert [run.check_type for run in runs] == [
+            "tcp_connect",
+            "dns_servers",
+            "host_ping",
+        ]
+        assert all("192.168.10.50:" not in run.target for run in runs)
+    assert service.shutdown(2000) is True

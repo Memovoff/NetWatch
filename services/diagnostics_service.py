@@ -20,7 +20,11 @@ from app.constants import (
 from app.timeutil import utcnow
 from core.event_manager import EventManager
 from core.network_diagnostics import DiagnosticResult, NetworkDiagnostics
-from core.probes import ReverseDnsResolver, TcpConnectProbe
+from core.probes import (
+    ReverseDnsResolver,
+    TcpConnectProbe,
+    tcp_connections_are_intercepted,
+)
 from core.validators import (
     normalize_domain,
     validate_ipv4,
@@ -31,7 +35,7 @@ from database.connection import Database
 from database.models import DeviceEvent
 from database.repositories import DeviceRepository, DiagnosticRepository
 from models.device import DiagnosticCheckType, DiagnosticStatus
-from models.scan_result import ProbeResult
+from models.scan_result import ProbeResult, TcpOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +67,7 @@ class DeviceDiagnosticsOutcome:
     check_method: str
     open_services: tuple[OpenService, ...]
     reverse_hostname: str | None
+    tcp_intercepted: bool = False
     events: tuple[DeviceEvent, ...] = ()
 
 
@@ -117,6 +122,7 @@ class _DeviceDiagnosisWorker(QRunnable):
         ip_address: str,
         reverse_resolver: ReverseDnsResolver,
         tcp_probe: TcpConnectProbe,
+        proxy_detector: Callable[[], bool],
     ) -> None:
         super().__init__()
         self.setAutoDelete(True)
@@ -128,6 +134,7 @@ class _DeviceDiagnosisWorker(QRunnable):
         self._ip = ip_address
         self._reverse = reverse_resolver
         self._tcp_probe = tcp_probe
+        self._proxy_detector = proxy_detector
 
     @Slot()
     def run(self) -> None:
@@ -137,18 +144,25 @@ class _DeviceDiagnosisWorker(QRunnable):
             ping_duration = max(1, round((time.perf_counter() - ping_started) * 1000))
             ping_result = self._diagnostics.host_result_from_probe(self._ip, ping_probe, ping_duration)
             reverse_name = self._reverse.lookup(self._ip, timeout=0.8)
-            tcp_outcome = self._tcp_probe.probe_ports(
-                self._ip, DIAGNOSTIC_TCP_PORTS, self._config.scan_tcp_timeout
-            )
+            tcp_intercepted = self._proxy_detector()
+            if tcp_intercepted:
+                tcp_outcome = TcpOutcome(False, (), None)
+            else:
+                tcp_outcome = self._tcp_probe.probe_ports(
+                    self._ip, DIAGNOSTIC_TCP_PORTS, self._config.scan_tcp_timeout
+                )
             open_services = tuple(
                 OpenService(port=port, name=TCP_SERVICE_NAMES.get(port, f"TCP/{port}"))
                 for port in tcp_outcome.open_ports
             )
-            reachable = ping_probe.reachable or tcp_outcome.reachable
+            tcp_reachable = tcp_outcome.reachable and not tcp_intercepted
+            reachable = ping_probe.reachable or tcp_reachable
             response_time = (
-                ping_probe.response_time_ms if ping_probe.reachable else tcp_outcome.response_time_ms
+                ping_probe.response_time_ms
+                if ping_probe.reachable
+                else (tcp_outcome.response_time_ms if tcp_reachable else None)
             )
-            method = "icmp" if ping_probe.reachable else ("tcp" if tcp_outcome.reachable else "icmp+tcp")
+            method = "icmp" if ping_probe.reachable else ("tcp" if tcp_reachable else "icmp")
             checked_at = utcnow()
             saved_results: list[DiagnosticResult] = [ping_result]
             for service in open_services:
@@ -191,12 +205,13 @@ class _DeviceDiagnosisWorker(QRunnable):
                 device_id=self._device_id,
                 checked_at=checked_at,
                 ping=ping_probe,
-                tcp_reachable=tcp_outcome.reachable,
+                tcp_reachable=tcp_reachable,
                 reachable=reachable,
                 response_time_ms=response_time,
                 check_method=method,
                 open_services=open_services,
                 reverse_hostname=reverse_name,
+                tcp_intercepted=tcp_intercepted,
                 events=events,
             )
         )
@@ -218,6 +233,7 @@ class DiagnosticsService(QObject):
         events: EventManager,
         reverse_resolver: ReverseDnsResolver | None = None,
         tcp_probe: TcpConnectProbe | None = None,
+        proxy_detector: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self._config = config
@@ -230,6 +246,7 @@ class DiagnosticsService(QObject):
         self._worker: QRunnable | None = None
         self._reverse = reverse_resolver or ReverseDnsResolver()
         self._tcp_probe = tcp_probe or TcpConnectProbe(config.scan_tcp_timeout)
+        self._proxy_detector = proxy_detector or tcp_connections_are_intercepted
 
     @property
     def is_busy(self) -> bool:
@@ -297,6 +314,7 @@ class DiagnosticsService(QObject):
             ip_address=ip,
             reverse_resolver=self._reverse,
             tcp_probe=self._tcp_probe,
+            proxy_detector=self._proxy_detector,
         )
         worker.signals.finished.connect(self._on_device_finished)
         worker.signals.failed.connect(self._on_device_failed)

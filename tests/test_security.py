@@ -217,18 +217,20 @@ def test_runtime_code_has_no_shell_execution_or_external_network_clients() -> No
 
 
 def test_subprocess_calls_use_argument_lists_and_timeouts() -> None:
-    for relative in ("core/probes.py", "core/network_interface.py"):
-        source = (ROOT / relative).read_text(encoding="utf-8")
-        assert "shell=False" in source
-        assert "shell=True" not in source
-        assert "timeout=" in source
-        assert "creationflags=" in source
-    # Единственные системные утилиты, которые вызывает приложение.
     probes = (ROOT / "core/probes.py").read_text(encoding="utf-8")
-    interface = (ROOT / "core/network_interface.py").read_text(encoding="utf-8")
+    assert "shell=False" in probes
+    assert "shell=True" not in probes
+    assert "timeout=" in probes
+    assert "creationflags=" in probes
+    # Единственные системные утилиты, которые вызывает приложение.
     assert '"ping"' in probes and '"arp"' in probes
-    assert '"powershell.exe"' in interface
-    assert "Get-NetIPConfiguration" in interface
+    assert "SendARP" in probes  # подтверждение кандидатов из ARP-таблицы через Windows API
+    # Параметры интерфейсов читаются из реестра Windows: PowerShell не запускается.
+    interface = (ROOT / "core/network_interface.py").read_text(encoding="utf-8")
+    assert "subprocess" not in interface
+    assert "powershell.exe" not in interface.casefold()
+    assert "Get-NetIPConfiguration" not in interface
+    assert "winreg" in interface
     for dynamic in ('f"powershell', 'f"ping', 'f"arp'):
         assert dynamic not in probes and dynamic not in interface
 

@@ -105,7 +105,7 @@ def test_probe_host_and_host_result_from_probe_share_icmp_result() -> None:
 
 def test_dns_servers_check_variants() -> None:
     connector = _Connector({("1.1.1.1", 53): 0, ("8.8.8.8", 53): 0})
-    diagnostics = NetworkDiagnostics(connector=connector, tcp_timeout=0.2)
+    diagnostics = NetworkDiagnostics(connector=connector, tcp_timeout=0.2, proxy_detector=lambda: False)
     none = diagnostics.check_dns_servers([])
     assert none.status == DiagnosticStatus.WARNING.value and none.target == "—"
     assert connector.calls == []
@@ -178,7 +178,7 @@ def test_tcp_check_success_refused_timeout_other_and_domain() -> None:
         ("192.168.1.10", 9000): 12345,
     }
     connector = _Connector(codes)
-    diagnostics = NetworkDiagnostics(connector=connector, tcp_timeout=0.4)
+    diagnostics = NetworkDiagnostics(connector=connector, tcp_timeout=0.4, proxy_detector=lambda: False)
     ok = diagnostics.check_tcp("192.168.1.10", "443")
     assert ok.status == DiagnosticStatus.SUCCESS.value and ok.target == "192.168.1.10:443"
     assert connector.calls[0] == ("192.168.1.10", 443, 0.4)
@@ -190,12 +190,21 @@ def test_tcp_check_success_refused_timeout_other_and_domain() -> None:
     assert "код 12345" in other.summary and other.possible_cause is not None
 
     resolver = _resolver_factory(_getaddrinfo_results("192.168.1.10"))
-    by_name = NetworkDiagnostics(connector=connector, resolver=resolver, tcp_timeout=0.4, dns_timeout=0.5)
+    by_name = NetworkDiagnostics(
+        connector=connector,
+        resolver=resolver,
+        tcp_timeout=0.4,
+        dns_timeout=0.5,
+        proxy_detector=lambda: False,
+    )
     resolved = by_name.check_tcp("example.com", 443)
     assert resolved.status == DiagnosticStatus.SUCCESS.value and resolved.target == "example.com:443"
     assert resolver.calls[0][0] == "example.com"  # type: ignore[attr-defined]
     unresolved = NetworkDiagnostics(
-        connector=connector, resolver=_resolver_factory([], error=socket.gaierror("fail")), dns_timeout=0.5
+        connector=connector,
+        resolver=_resolver_factory([], error=socket.gaierror("fail")),
+        dns_timeout=0.5,
+        proxy_detector=lambda: False,
     ).check_tcp("missing.example", 443)
     assert unresolved.status == DiagnosticStatus.FAILED.value and "разрешить" in unresolved.summary
     for bad_host, bad_port in (
@@ -206,3 +215,30 @@ def test_tcp_check_success_refused_timeout_other_and_domain() -> None:
     ):
         with pytest.raises(ValueError):
             diagnostics.check_tcp(bad_host, bad_port)
+
+
+def test_proxy_interception_turns_tcp_and_dns_checks_into_warnings() -> None:
+    connector = _Connector({("1.1.1.1", 53): 0, ("192.168.1.10", 443): 0})
+    resolver = _resolver_factory(_getaddrinfo_results("192.168.1.10"))
+    diagnostics = NetworkDiagnostics(
+        connector=connector,
+        resolver=resolver,
+        tcp_timeout=0.2,
+        dns_timeout=0.5,
+        proxy_detector=lambda: True,
+    )
+    tcp = diagnostics.check_tcp("192.168.1.10", "443")
+    assert tcp.status == DiagnosticStatus.WARNING.value
+    assert tcp.target == "192.168.1.10:443"
+    assert "прокси/VPN" in tcp.summary
+    assert tcp.possible_cause and "прокси" in tcp.possible_cause
+    dns = diagnostics.check_dns_servers(["1.1.1.1"])
+    assert dns.status == DiagnosticStatus.WARNING.value
+    assert "прокси/VPN" in dns.summary
+    assert dns.target == "1.1.1.1"
+    # Ни TCP-подключения, ни DNS-запросы не выполняются при обнаруженном перехвате.
+    assert connector.calls == []
+    assert resolver.calls == []  # type: ignore[attr-defined]
+    # ICMP-проверки не зависят от перехвата TCP и продолжают работать.
+    ping = NetworkDiagnostics(ping_probe=_Ping({"192.168.1.10"}), proxy_detector=lambda: True)
+    assert ping.check_host("192.168.1.10").status == DiagnosticStatus.SUCCESS.value

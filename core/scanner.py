@@ -22,6 +22,8 @@ from core.probes import (
     SystemArpTableReader,
     SystemPingProbe,
     TcpConnectProbe,
+    WindowsSendArpProbe,
+    tcp_connections_are_intercepted,
 )
 from core.validators import normalize_mac, sanitize_single_line
 from models.device import ScanMode, ScanStatus
@@ -50,6 +52,7 @@ _PHASE_LABELS: dict[ScanPhase, str] = {
     ScanPhase.DONE: "Завершено",
 }
 _MAX_HOSTNAME_LOOKUPS = 64
+_MAX_ARP_CANDIDATES = 48
 
 
 class ArpProbeLike(Protocol):
@@ -100,6 +103,8 @@ class NetworkScanner:
         arp_table_reader: ArpTableReaderLike | None = None,
         hostname_resolver: HostnameResolverLike | None = None,
         arp_available: Callable[[], bool] | None = None,
+        tcp_intercepted_check: Callable[[], bool] | None = None,
+        arp_candidate_verifier: Callable[[Sequence[str]], dict[str, str]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] = utcnow,
     ) -> None:
@@ -114,8 +119,17 @@ class NetworkScanner:
         else:
             checker = getattr(self._arp_probe, "is_available", None)
             self._arp_available = checker if callable(checker) else (lambda: True)
+        self._tcp_intercepted_check = tcp_intercepted_check or tcp_connections_are_intercepted
+        self._arp_candidate_verifier = arp_candidate_verifier or self._verify_arp_candidates
         self._clock = clock
         self._now = now
+
+    @staticmethod
+    def _verify_arp_candidates(targets: Sequence[str]) -> dict[str, str]:
+        probe = WindowsSendArpProbe()
+        if not probe.is_available():
+            return {}
+        return probe.verify(targets)
 
     @property
     def arp_available(self) -> bool:
@@ -180,19 +194,28 @@ class NetworkScanner:
 
         use_arp = bool(self._arp_available())
         use_icmp = request.mode == ScanMode.EXTENDED
-        use_tcp = request.mode == ScanMode.EXTENDED
+        use_tcp = False
         if request.mode == ScanMode.FAST and not use_arp:
             use_icmp = True
             warnings.append(
-                "ARP-сканирование недоступно (не установлен Npcap или нет прав на raw-сокеты). "
-                "Использовано ICMP-обнаружение; MAC-адреса получены из системной ARP-таблицы, "
-                "если они там есть."
+                "ARP-сканирование недоступно (Npcap не установлен или нет прав на raw-сокеты). "
+                "Использовано ICMP-обнаружение и системная ARP-таблица: устройства, ответившие "
+                "только на ARP, добавляются после точечной проверки."
             )
         elif request.mode == ScanMode.EXTENDED and not use_arp:
             warnings.append(
-                "ARP-сканирование недоступно (не установлен Npcap или нет прав на raw-сокеты). "
-                "Обнаружение выполнено через ICMP и ограниченные TCP-проверки."
+                "ARP-сканирование недоступно (Npcap не установлен или нет прав на raw-сокеты). "
+                "Обнаружение выполняется через ICMP, ограниченные TCP-проверки и системную "
+                "ARP-таблицу."
             )
+        if request.mode == ScanMode.EXTENDED:
+            if self._tcp_intercepted_check():
+                warnings.append(
+                    "TCP-проверки отключены: обнаружен прозрачный прокси/VPN, который принимает "
+                    "соединения к произвольным адресам и делает TCP-результаты недостоверными."
+                )
+            else:
+                use_tcp = True
         arp_used = False
         checked = 0
         chunk_size = max(4, self._config.scan_chunk_size)
@@ -377,6 +400,58 @@ class NetworkScanner:
                     current_target=chunk_label,
                 )
 
+            if not cancel.is_set():
+                arp_table = self._read_arp_table()
+                missing_mac = any(host.mac_address is None for host in discovered.values())
+                if missing_mac and not arp_table and not cancel.wait(0.2):
+                    # Даём ОС время обновить ARP-кэш после ICMP-ответов, затем читаем ещё раз.
+                    arp_table = self._read_arp_table()
+                for ip, host in list(discovered.items()):
+                    if host.mac_address is None and ip in arp_table:
+                        try:
+                            discovered[ip] = replace(host, mac_address=normalize_mac(arp_table[ip]))
+                        except ValueError:
+                            continue
+                if not arp_used and not cancel.is_set():
+                    # ICMP-зонд заставляет ОС разрешить IP в ARP, поэтому устройства, игнорирующие
+                    # ICMP (телефоны, ТВ, IoT), могут присутствовать в системной ARP-таблице.
+                    # Кандидатов из таблицы точечно подтверждаем через SendARP.
+                    candidates: list[str] = []
+                    for ip in targets:
+                        if ip in discovered or ip not in arp_table:
+                            continue
+                        if not request.interface.contains(ip):
+                            # ARP-таблица относится только к локальному L2-сегменту.
+                            continue
+                        try:
+                            if normalize_mac(arp_table[ip]) is not None:
+                                candidates.append(ip)
+                        except ValueError:
+                            continue
+                    if candidates:
+                        try:
+                            verified = self._arp_candidate_verifier(candidates[:_MAX_ARP_CANDIDATES])
+                        except Exception as exc:  # проверка кандидатов необязательна
+                            logger.debug("ARP candidate verification failed: %s", exc)
+                            verified = {}
+                        for ip, mac_text in verified.items():
+                            if ip not in target_set or ip in discovered or cancel.is_set():
+                                continue
+                            try:
+                                mac = normalize_mac(mac_text)
+                            except ValueError:
+                                continue
+                            if mac is None:
+                                continue
+                            add_host(
+                                DiscoveredHost(
+                                    ip_address=ip,
+                                    mac_address=mac,
+                                    response_time_ms=None,
+                                    discovery_method="arp",
+                                )
+                            )
+
             if discovered and not cancel.is_set():
                 self._emit(
                     progress_callback,
@@ -404,19 +479,6 @@ class NetworkScanner:
                     cleaned = sanitize_single_line(hostname or "", 255).rstrip(".")
                     if cleaned and cleaned != ip:
                         discovered[ip] = replace(discovered[ip], hostname=cleaned)
-
-        if discovered and not cancel.is_set():
-            missing_mac = any(host.mac_address is None for host in discovered.values())
-            arp_table = self._read_arp_table()
-            if missing_mac and not arp_table and not cancel.wait(0.2):
-                # Даём ОС время обновить ARP-кэш после ICMP-ответов, затем читаем ещё раз.
-                arp_table = self._read_arp_table()
-            for ip, host in list(discovered.items()):
-                if host.mac_address is None and ip in arp_table:
-                    try:
-                        discovered[ip] = replace(host, mac_address=normalize_mac(arp_table[ip]))
-                    except ValueError:
-                        continue
 
         cancelled = cancel.is_set()
         status = ScanStatus.CANCELLED.value if cancelled else ScanStatus.COMPLETED.value

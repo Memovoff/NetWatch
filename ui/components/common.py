@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QResizeEvent, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -33,6 +34,66 @@ def make_label(text: str = "", role: str = "") -> QLabel:
     if role:
         label.setProperty("role", role)
     return label
+
+
+class WrappingLabel(QLabel):
+    """QLabel с переносом слов и пересчётом высоты под текущую ширину.
+
+    Внутри QScrollArea обычный QLabel с wordWrap иногда получает заниженную высоту
+    (особенно при изменении ширины окна и масштаба DPI), из-за чего строки наезжают
+    друг на друга. Здесь минимальная высота явно пересчитывается через heightForWidth
+    при изменении текста, ширины и показе виджета.
+    """
+
+    def __init__(self, text: str = "", role: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        if role:
+            self.setProperty("role", role)
+        self.setWordWrap(True)
+        self.setMinimumWidth(24)
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self._required_height = 0
+        self._syncing = False
+        super().setText(text)
+        self._sync_height()
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self._sync_height()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_height()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._sync_height()
+
+    def _sync_height(self) -> None:
+        if self._syncing:
+            return
+        width = self.width()
+        if width <= 0:
+            return
+        self._syncing = True
+        try:
+            self.ensurePolished()
+            previous = self.minimumHeight()
+            # QLabel.heightForWidth учитывает текущий minimumHeight, поэтому перед пересчётом
+            # его нужно сбросить — иначе завышенная высота «застревает» навсегда.
+            if previous > 0:
+                self.setMinimumHeight(0)
+            required = self.heightForWidth(width)
+            if required <= 0:
+                required = self.sizeHint().height()
+            required = max(required, 14)
+            self._required_height = required
+            self.setMinimumHeight(required)
+        finally:
+            self._syncing = False
 
 
 def make_card(parent: QWidget | None = None) -> QFrame:
@@ -84,8 +145,7 @@ class PageHeader(QWidget):
         text_layout.setContentsMargins(0, 0, 0, 0)
         text_layout.setSpacing(4)
         self.title_label = make_label(title, "pageTitle")
-        self.subtitle_label = make_label(subtitle, "pageSubtitle")
-        self.subtitle_label.setWordWrap(True)
+        self.subtitle_label = WrappingLabel(subtitle, "pageSubtitle")
         self.subtitle_label.setVisible(bool(subtitle))
         text_layout.addWidget(self.title_label)
         text_layout.addWidget(self.subtitle_label)
@@ -121,8 +181,7 @@ class InfoRow(QWidget):
         self.name_label = make_label(label, "fieldLabel")
         self.name_label.setFixedWidth(112)
         self.name_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.value_label = make_label(value, "value")
-        self.value_label.setWordWrap(True)
+        self.value_label = WrappingLabel(value, "value")
         self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         if selectable:
             self.value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)

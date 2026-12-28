@@ -231,7 +231,6 @@ QPushButton[variant="segment"]:checked {
     background: $surface;
     border: 1px solid $border;
     color: $text;
-    font-weight: 600;
 }
 QPushButton[variant="segment"]:disabled { color: $text_tertiary; }
 

@@ -33,6 +33,7 @@ from services.diagnostics_service import (
 from ui.components.common import (
     IconTile,
     InfoRow,
+    WrappingLabel,
     make_divider,
     make_label,
 )
@@ -78,7 +79,7 @@ class DeviceDetailPanel(QFrame):
         self._diag_errors: dict[int, str] = {}
         self._diag_pending_id: int | None = None
         self.setProperty("role", "card")
-        self.setMinimumWidth(332)
+        self.setMinimumWidth(320)
         self.setMaximumWidth(392)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
 
@@ -98,11 +99,9 @@ class DeviceDetailPanel(QFrame):
         title_layout = QVBoxLayout()
         title_layout.setContentsMargins(0, 0, 0, 0)
         title_layout.setSpacing(2)
-        self.name_label = make_label("", "sectionTitle")
-        self.name_label.setWordWrap(True)
+        self.name_label = WrappingLabel("", "sectionTitle")
         self.name_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.subtitle_label = make_label("", "caption")
-        self.subtitle_label.setWordWrap(True)
+        self.subtitle_label = WrappingLabel("", "caption")
         title_layout.addWidget(self.name_label)
         title_layout.addWidget(self.subtitle_label)
         top_row.addLayout(title_layout, 1)
@@ -185,8 +184,7 @@ class DeviceDetailPanel(QFrame):
         for row in self.rows.values():
             row.name_label.setFixedWidth(128)
             view_layout.addWidget(row)
-        self.category_hint = make_label("", "caption")
-        self.category_hint.setWordWrap(True)
+        self.category_hint = WrappingLabel("", "caption")
         view_layout.addSpacing(4)
         view_layout.addWidget(self.category_hint)
         content_layout.addWidget(self.view_box)
@@ -245,12 +243,11 @@ class DeviceDetailPanel(QFrame):
 
         content_layout.addWidget(make_divider())
         content_layout.addWidget(make_label("Диагностика устройства", "cardTitle"))
-        hint = make_label(
+        hint = WrappingLabel(
             "ICMP-проверка, обратное разрешение имени и TCP-подключения к ограниченному "
             "набору общеизвестных портов.",
             "caption",
         )
-        hint.setWordWrap(True)
         content_layout.addWidget(hint)
         self.diag_layout = QVBoxLayout()
         self.diag_layout.setContentsMargins(0, 2, 0, 0)
@@ -501,19 +498,17 @@ class DeviceDetailPanel(QFrame):
         self._diag_spinner.setVisible(False)
         error = self._diag_errors.get(device.id)
         if error:
-            label = make_label(error, "secondary")
-            label.setWordWrap(True)
+            label = WrappingLabel(error, "secondary")
             label.setStyleSheet(f"color: {tokens.danger}; font-size: 12px;")
             self.diag_layout.addWidget(label)
             return
         outcome = self._diag_results.get(device.id)
         if outcome is None:
-            hint = make_label(
+            hint = WrappingLabel(
                 "Нажмите «Проверить», чтобы выполнить проверку доступности, определить "
                 "открытые сервисы из ограниченного списка портов и обратное имя.",
                 "caption",
             )
-            hint.setWordWrap(True)
             self.diag_layout.addWidget(hint)
             return
         ping_text = (
@@ -521,32 +516,39 @@ class DeviceDetailPanel(QFrame):
             if outcome.ping.reachable
             else "ICMP: узел не ответил на запрос"
         )
-        ping_label = QLabel(ping_text)
-        ping_label.setTextFormat(Qt.TextFormat.PlainText)
-        ping_label.setWordWrap(True)
+        ping_label = WrappingLabel(ping_text)
         ping_color = tokens.success if outcome.ping.reachable else tokens.warning
         ping_label.setStyleSheet(f"color: {ping_color}; font-size: 12px; font-weight: 600;")
         self.diag_layout.addWidget(ping_label)
-        if outcome.tcp_reachable:
-            tcp_text = "TCP: узел отвечает на подключения"
+        if outcome.tcp_intercepted:
+            proxy_label = WrappingLabel(
+                "TCP-проверки недоступны: трафик перехватывается прокси/VPN", "caption"
+            )
+            proxy_label.setStyleSheet(f"color: {tokens.warning}; font-size: 12px; font-weight: 600;")
+            self.diag_layout.addWidget(proxy_label)
         else:
-            tcp_text = "TCP: узел не ответил ни на один из проверенных портов"
-        tcp_label = QLabel(tcp_text)
-        tcp_label.setTextFormat(Qt.TextFormat.PlainText)
-        tcp_label.setWordWrap(True)
-        tcp_color = tokens.success if outcome.tcp_reachable else tokens.warning
-        tcp_label.setStyleSheet(f"color: {tcp_color}; font-size: 12px; font-weight: 600;")
-        self.diag_layout.addWidget(tcp_label)
+            if outcome.tcp_reachable:
+                tcp_text = "TCP: узел отвечает на подключения"
+            else:
+                tcp_text = "TCP: узел не ответил ни на один из проверенных портов"
+            tcp_label = WrappingLabel(tcp_text)
+            tcp_color = tokens.success if outcome.tcp_reachable else tokens.warning
+            tcp_label.setStyleSheet(f"color: {tcp_color}; font-size: 12px; font-weight: 600;")
+            self.diag_layout.addWidget(tcp_label)
         if outcome.reverse_hostname:
-            self.diag_layout.addWidget(make_label(f"Обратное имя: {outcome.reverse_hostname}", "caption"))
-        if outcome.open_services:
-            self.diag_layout.addWidget(make_label("Открытые сервисы", "fieldLabel"))
-            for service in outcome.open_services:
-                self.diag_layout.addWidget(make_label(f"TCP/{service.port}  ·  {service.name}", "secondary"))
-        else:
-            no_services = make_label("Открытых сервисов из ограниченного списка не найдено.", "caption")
-            no_services.setWordWrap(True)
-            self.diag_layout.addWidget(no_services)
+            self.diag_layout.addWidget(WrappingLabel(f"Обратное имя: {outcome.reverse_hostname}", "caption"))
+        if not outcome.tcp_intercepted:
+            if outcome.open_services:
+                self.diag_layout.addWidget(make_label("Открытые сервисы", "fieldLabel"))
+                for service in outcome.open_services:
+                    self.diag_layout.addWidget(
+                        WrappingLabel(f"TCP/{service.port}  ·  {service.name}", "secondary")
+                    )
+            else:
+                no_services = WrappingLabel(
+                    "Открытых сервисов из ограниченного списка не найдено.", "caption"
+                )
+                self.diag_layout.addWidget(no_services)
         self.diag_layout.addWidget(make_label(f"Проверено {format_relative(outcome.checked_at)}", "tertiary"))
 
     # ------------------------------------------------------------------ history
@@ -569,11 +571,9 @@ class DeviceDetailPanel(QFrame):
         for entry in entries:
             block = QVBoxLayout()
             block.setSpacing(1)
-            title = make_label(entry.title, "value")
-            title.setWordWrap(True)
+            title = WrappingLabel(entry.title, "value")
             title.setStyleSheet("font-size: 12px; font-weight: 600;")
-            desc = make_label(entry.description, "caption")
-            desc.setWordWrap(True)
+            desc = WrappingLabel(entry.description, "caption")
             time_label = make_label(
                 f"{format_relative(entry.timestamp)} · {format_short_datetime(entry.timestamp)}",
                 "tertiary",

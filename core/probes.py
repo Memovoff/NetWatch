@@ -15,7 +15,9 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Any
 
 from app.constants import MAX_TCP_PORTS
 from core.validators import normalize_mac, sanitize_single_line, validate_ipv4
@@ -336,6 +338,129 @@ def tcp_connect_once(ip_address: str, port: int, timeout: float) -> int:
         return int(exc.errno) if isinstance(exc.errno, int) else -1
 
 
+_PROXY_CONTROL_TARGETS = (("192.0.2.1", 80), ("198.51.100.1", 443))
+_PROXY_CONTROL_TIMEOUT = 0.3
+_PROXY_CACHE_TTL = 60.0
+_proxy_cache: tuple[float, bool] | None = None
+_proxy_cache_lock = threading.Lock()
+
+
+def tcp_connections_are_intercepted(*, force: bool = False) -> bool:
+    """Обнаруживает прозрачный прокси/VPN, принимающий TCP-соединения к любым адресам.
+
+    Проверка подключается к зарезервированным TEST-NET адресам (RFC 5737), которые не должны
+    принимать соединения. Если соединение «устанавливается», результаты TCP-проб недостоверны.
+    Результат кэшируется на 60 секунд, чтобы не задерживать каждую проверку.
+    """
+    global _proxy_cache
+    now = time.monotonic()
+    with _proxy_cache_lock:
+        if not force and _proxy_cache is not None and now - _proxy_cache[0] < _PROXY_CACHE_TTL:
+            return _proxy_cache[1]
+    intercepted = False
+    for ip, port in _PROXY_CONTROL_TARGETS:
+        if tcp_connect_once(ip, port, _PROXY_CONTROL_TIMEOUT) == 0:
+            intercepted = True
+            break
+    with _proxy_cache_lock:
+        _proxy_cache = (time.monotonic(), intercepted)
+    return intercepted
+
+
+def clear_tcp_proxy_cache() -> None:
+    global _proxy_cache
+    with _proxy_cache_lock:
+        _proxy_cache = None
+
+
+class WindowsSendArpProbe:
+    """Точечная проверка ARP через Windows API SendARP (без Npcap и прав администратора).
+
+    Используется только для подтверждения кандидатов, уже найденных в системной ARP-таблице,
+    а не для полного перебора подсети: SendARP блокируется до ~4 с на каждый неответивший адрес.
+    """
+
+    def __init__(self, resolver: Callable[[str], tuple[int, str | None]] | None = None) -> None:
+        self._resolver = resolver
+        self._iphlpapi: Any = None
+        if resolver is None and _IS_WINDOWS:
+            try:
+                self._iphlpapi = ctypes.windll.iphlpapi
+            except (AttributeError, OSError):
+                self._iphlpapi = None
+
+    def is_available(self) -> bool:
+        return self._resolver is not None or self._iphlpapi is not None
+
+    def _send_arp(self, ip_address: str) -> tuple[int, str | None]:
+        raw_mac: str | None = None
+        if self._resolver is not None:
+            code, mac = self._resolver(ip_address)
+            raw_mac = mac
+        else:
+            if self._iphlpapi is None:
+                return -1, None
+            try:
+                ip_value = ctypes.c_ulong.from_buffer_copy(socket.inet_aton(validate_ipv4(ip_address)))
+                mac_buffer = (ctypes.c_ubyte * 6)()
+                size = ctypes.c_ulong(6)
+                code = int(
+                    self._iphlpapi.SendARP(
+                        ip_value, ctypes.c_ulong(0), ctypes.byref(mac_buffer), ctypes.byref(size)
+                    )
+                )
+            except (OSError, ValueError):
+                return -1, None
+            if code == 0 and size.value >= 6:
+                raw_mac = bytes(mac_buffer[:6]).hex()
+        if code != 0 or not raw_mac:
+            return code, None
+        try:
+            normalized = normalize_mac(raw_mac)
+        except ValueError:
+            return code, None
+        if normalized is None or int(normalized[:2], 16) & 0x01:
+            return code, None
+        return 0, normalized
+
+    def verify(
+        self,
+        targets: Sequence[str],
+        *,
+        cancel_event: threading.Event | None = None,
+        max_workers: int = 16,
+    ) -> dict[str, str]:
+        if not self.is_available() or not targets:
+            return {}
+        cleaned: list[str] = []
+        for target in targets:
+            try:
+                ip = validate_ipv4(target)
+            except ValueError:
+                continue
+            if ip not in cleaned:
+                cleaned.append(ip)
+        if not cleaned:
+            return {}
+        results: dict[str, str] = {}
+        workers = max(1, min(max_workers, len(cleaned)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="netwatch-sendarp") as pool:
+            futures = {
+                pool.submit(self._send_arp, ip): ip
+                for ip in cleaned
+                if cancel_event is None or not cancel_event.is_set()
+            }
+            for future in as_completed(futures):
+                ip = futures[future]
+                try:
+                    code, mac = future.result()
+                except Exception:  # граница обработки ответа системного API
+                    code, mac = -1, None
+                if code == 0 and mac:
+                    results[ip] = mac
+        return results
+
+
 __all__ = [
     "ArpUnavailableError",
     "ReverseDnsResolver",
@@ -343,8 +468,11 @@ __all__ = [
     "SystemArpTableReader",
     "SystemPingProbe",
     "TcpConnectProbe",
+    "WindowsSendArpProbe",
+    "clear_tcp_proxy_cache",
     "decode_console_output",
     "parse_arp_table_output",
     "parse_ping_rtt_ms",
     "tcp_connect_once",
+    "tcp_connections_are_intercepted",
 ]

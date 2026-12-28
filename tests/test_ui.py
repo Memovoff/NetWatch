@@ -181,7 +181,7 @@ def test_window_builds_all_pages_and_navigates(ui_context_factory, qtbot) -> Non
         "settings",
     }
     assert window.windowTitle() == "NetWatch"
-    assert window.minimumSize().width() == 1200 and window.minimumSize().height() == 800
+    assert window.minimumSize().width() == 960 and window.minimumSize().height() == 600
     qtbot.wait(80)
     assert window.stack.currentWidget() is window.pages["dashboard"]
     for key in ("devices", "topology", "scanner", "diagnostics", "history", "settings", "dashboard"):
@@ -1059,6 +1059,10 @@ def test_settings_page_controls_persist_and_update_monitoring(
     window.navigate_to("settings")
     qtbot.wait(120)
     page = window.pages["settings"]
+    # Содержимое страницы действительно размещено в прокручиваемой области и видно.
+    assert page.theme_control.isVisible() is True
+    assert page.monitor_switch.isVisible() is True
+    assert page.export_csv_button.isVisible() is True
     assert page.theme_control.value() == "light"
     assert page.monitor_switch.isChecked() is False
     assert page.interval_combo.isEnabled() is False
@@ -1139,3 +1143,292 @@ def test_settings_page_controls_persist_and_update_monitoring(
     assert loaded.history_retention_days == 45
     assert loaded.monitor_interval == 10 and loaded.monitor_discover_new is False
     window.close()
+
+
+# --------------------------------------------------- layout, DPI и отзывчивость
+def test_device_detail_shows_proxy_warning_without_open_services(ui_context_factory, qtbot) -> None:
+    from PySide6.QtWidgets import QLabel
+
+    from services.diagnostics_service import DeviceDiagnosticsOutcome
+
+    ctx = ui_context_factory()
+    ids = _seed_devices(ctx)
+    window = _make_window(ctx, qtbot)
+    window.navigate_to("devices", ids["printer"])
+    qtbot.wait(120)
+    detail = window.pages["devices"].detail
+    outcome = DeviceDiagnosticsOutcome(
+        device_id=ids["printer"],
+        checked_at=utcnow(),
+        ping=ProbeResult(reachable=True, response_time_ms=2.0, method="icmp"),
+        tcp_reachable=False,
+        reachable=True,
+        response_time_ms=2.0,
+        check_method="icmp",
+        open_services=(),
+        reverse_hostname=None,
+        tcp_intercepted=True,
+    )
+    ctx.diagnostics.device_finished.emit(outcome)
+    qtbot.wait(40)
+    texts = [label.text() for label in detail.findChildren(QLabel)]
+    assert any("TCP-проверки недоступны: трафик перехватывается прокси/VPN" in text for text in texts)
+    assert not any(text.startswith("TCP: узел") for text in texts)
+    assert not any(text == "Открытые сервисы" for text in texts)
+    window.close()
+
+
+def test_wrapping_label_recomputes_height_for_width(qapp) -> None:
+    from ui.components.common import WrappingLabel
+
+    class _MeasuredLabel(WrappingLabel):
+        """QLabel с предсказуемым heightForWidth: offscreen-платформа не содержит шрифтов."""
+
+        def __init__(self) -> None:
+            self.required = 48
+            super().__init__("Довольно длинный текст для проверки переноса.", "caption")
+
+        def heightForWidth(self, _width: int) -> int:
+            # Как и QLabel, учитываем текущий minimumHeight — проверяем отсутствие «залипания».
+            return max(self.minimumHeight(), self.required)
+
+    label = _MeasuredLabel()
+    try:
+        assert label.wordWrap() is True and label.textFormat() == Qt.TextFormat.PlainText
+        assert label.sizePolicy().hasHeightForWidth() is True
+        label.show()
+        label.resize(160, 40)
+        qapp.processEvents()
+        assert label.minimumHeight() == 48
+        # При увеличении ширины минимальная высота уменьшается.
+        label.required = 20
+        label.resize(640, 40)
+        qapp.processEvents()
+        assert label.minimumHeight() == 20
+        # Изменение текста тоже пересчитывает высоту.
+        label.required = 66
+        label.setText("Новый длинный текст")
+        assert label.minimumHeight() == 66
+        # Нулевая высота от метрик заменяется запасной из sizeHint (не менее 14).
+        label.required = 0
+        label.resize(320, 40)
+        qapp.processEvents()
+        assert label.minimumHeight() >= 14
+    finally:
+        label.close()
+
+
+def test_pages_adapt_to_small_window_without_crushing_controls(ui_context_factory, qtbot) -> None:
+    from PySide6.QtWidgets import QBoxLayout
+
+    ctx = ui_context_factory()
+    ids = _seed_devices(ctx)
+    _seed_diagnostics(ctx)
+    window = _make_window(ctx, qtbot)
+    window.resize(960, 600)
+    qtbot.wait(120)
+
+    diagnostics = window.pages["diagnostics"]
+    window.navigate_to("diagnostics")
+    qtbot.wait(100)
+    assert diagnostics._narrow is True
+    assert diagnostics.columns_layout.direction() == QBoxLayout.Direction.TopToBottom
+    for control in (
+        diagnostics.host_edit,
+        diagnostics.domain_edit,
+        diagnostics.tcp_host_edit,
+        diagnostics.tcp_port_edit,
+        diagnostics.gateway_button,
+        diagnostics.domain_button,
+        diagnostics.run_all_button,
+    ):
+        assert control.height() >= 34
+    assert diagnostics.page_scroll.widget() is not None
+    assert diagnostics.page_scroll.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+    scanner = window.pages["scanner"]
+    window.navigate_to("scanner")
+    qtbot.wait(100)
+    assert scanner._narrow is True
+    assert scanner.setup_row.direction() == QBoxLayout.Direction.TopToBottom
+    assert scanner.range_edit.height() >= 34
+    assert scanner.interface_combo.height() >= 34
+    assert scanner.results_card.minimumHeight() >= 240
+
+    settings = window.pages["settings"]
+    window.navigate_to("settings")
+    qtbot.wait(80)
+    assert settings._narrow is True
+    assert settings._columns_layout.direction() == QBoxLayout.Direction.TopToBottom
+    assert settings.theme_control.isVisible() is True
+    assert settings.theme_control.width() > 40
+
+    dashboard = window.pages["dashboard"]
+    window.navigate_to("dashboard")
+    qtbot.wait(100)
+    assert dashboard._narrow is True
+    assert dashboard._middle_layout.direction() == QBoxLayout.Direction.TopToBottom
+    assert dashboard._bottom_layout.direction() == QBoxLayout.Direction.TopToBottom
+
+    topology = window.pages["topology"]
+    window.navigate_to("topology")
+    qtbot.wait(120)
+    assert topology.footer_note.isVisible() is False
+    assert topology.view.minimumHeight() == 300
+
+    devices = window.pages["devices"]
+    window.navigate_to("devices")
+    qtbot.wait(120)
+    assert devices.detail.isVisible() is False
+    assert devices.left_card.isVisible() is True
+    assert devices.search_field.height() >= 34
+    assert devices.status_filter.width() >= 80
+    assert devices.vendor_filter.width() >= 80
+    devices.select_device(ids["printer"])
+    qtbot.wait(120)
+    # На узком экране панель устройства занимает всю ширину, таблица временно скрыта.
+    assert devices.detail.isVisible() is True
+    assert devices.left_card.isVisible() is False
+    assert devices.detail.width() >= 600
+    assert devices.splitter.width() <= devices.width()
+    devices.detail.close_button.click()
+    qtbot.wait(80)
+    assert devices.detail.isVisible() is False
+    assert devices.left_card.isVisible() is True
+    # Явный минимальный размер окна не раздувается раскладкой страниц.
+    assert window.minimumSize().width() == 960 and window.minimumSize().height() == 600
+    assert topology.page_scroll.widget() is not None
+
+    # Возврат к широкому окну снова включает двухпанельный каталог и двухколоночные страницы.
+    devices.select_device(ids["printer"])
+    qtbot.wait(80)
+    window.resize(1400, 900)
+    qtbot.wait(140)
+    assert devices.left_card.isVisible() is True
+    assert devices.detail.isVisible() is True
+    assert 300 <= devices.detail.width() <= 392
+    window.navigate_to("diagnostics")
+    qtbot.wait(80)
+    assert diagnostics._narrow is False
+    assert diagnostics.columns_layout.direction() == QBoxLayout.Direction.LeftToRight
+    window.navigate_to("scanner")
+    qtbot.wait(80)
+    assert scanner._narrow is False
+    assert scanner.setup_row.direction() == QBoxLayout.Direction.LeftToRight
+    window.navigate_to("settings")
+    qtbot.wait(80)
+    assert settings._narrow is False
+    assert settings._columns_layout.direction() == QBoxLayout.Direction.LeftToRight
+    window.navigate_to("dashboard")
+    qtbot.wait(80)
+    assert dashboard._narrow is False
+    assert dashboard._middle_layout.direction() == QBoxLayout.Direction.LeftToRight
+    window.close()
+
+
+def test_history_and_diagnostics_revisits_do_not_flash_loading_state(ui_context_factory, qtbot) -> None:
+    ctx = ui_context_factory()
+    _seed_devices(ctx)
+    _seed_diagnostics(ctx)
+    window = _make_window(ctx, qtbot)
+    window.navigate_to("history")
+    qtbot.wait(120)
+    history = window.pages["history"]
+    assert history.stack.currentWidget() is history.table
+    window.navigate_to("dashboard")
+    qtbot.wait(60)
+    window.navigate_to("history")
+    # Данные загружаются синхронно, без промежуточного экрана «Загрузка истории…».
+    assert history.stack.currentWidget() is history.table
+    history.period_combo.setCurrentIndex(history.period_combo.findData("today"))
+    assert history.stack.currentWidget() is history.table
+    history.segmented.set_value("scans", emit=True)
+    assert history.stack.currentWidget() is history.table
+    history.segmented.set_value("events", emit=True)
+    assert history.stack.currentWidget() is history.table
+
+    window.navigate_to("diagnostics")
+    diagnostics = window.pages["diagnostics"]
+    assert diagnostics.results_stack.currentWidget() is diagnostics.results_scroll
+    window.navigate_to("dashboard")
+    qtbot.wait(60)
+    window.navigate_to("diagnostics")
+    assert diagnostics.results_stack.currentWidget() is diagnostics.results_scroll
+    window.close()
+
+
+def test_center_window_clamps_to_small_screen(monkeypatch) -> None:
+    from PySide6.QtCore import QRect
+
+    from app.bootstrap import _center_window
+
+    class _Screen:
+        def __init__(self, rect: QRect) -> None:
+            self._rect = rect
+
+        def availableGeometry(self) -> QRect:
+            return self._rect
+
+    class _Window:
+        def __init__(self) -> None:
+            self.min_size = [960, 600]
+            self.size = [1400, 900]
+            self.pos = (0, 0)
+
+        def minimumWidth(self) -> int:
+            return self.min_size[0]
+
+        def minimumHeight(self) -> int:
+            return self.min_size[1]
+
+        def setMinimumSize(self, width: int, height: int) -> None:
+            self.min_size = [width, height]
+
+        def width(self) -> int:
+            return self.size[0]
+
+        def height(self) -> int:
+            return self.size[1]
+
+        def resize(self, width: int, height: int) -> None:
+            self.size = [width, height]
+
+        def frameGeometry(self) -> QRect:
+            return QRect(self.pos[0], self.pos[1], self.size[0], self.size[1])
+
+        def move(self, *args: object) -> None:
+            if len(args) == 1:
+                point = args[0]
+                self.pos = (point.x(), point.y())  # type: ignore[attr-defined]
+            else:
+                self.pos = (int(args[0]), int(args[1]))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        "app.bootstrap.QGuiApplication.primaryScreen",
+        lambda: _Screen(QRect(0, 0, 1280, 680)),
+    )
+    window = _Window()
+    _center_window(window)  # type: ignore[arg-type]
+    assert window.size == [1240, 620]
+    assert window.min_size == [960, 600]
+
+    # На очень небольшом рабочем столе минимальный размер окна снижается, чтобы оно поместилось.
+    monkeypatch.setattr(
+        "app.bootstrap.QGuiApplication.primaryScreen",
+        lambda: _Screen(QRect(0, 0, 800, 560)),
+    )
+    small = _Window()
+    _center_window(small)  # type: ignore[arg-type]
+    assert small.min_size == [800, 560]
+    assert small.size == [800, 560]
+    assert small.pos == (0, 0)
+
+    # Даже на крошечном экране окно не выходит за его пределы.
+    monkeypatch.setattr(
+        "app.bootstrap.QGuiApplication.primaryScreen",
+        lambda: _Screen(QRect(0, 0, 420, 360)),
+    )
+    tiny = _Window()
+    _center_window(tiny)  # type: ignore[arg-type]
+    assert tiny.min_size == [420, 360]
+    assert tiny.size == [420, 360]

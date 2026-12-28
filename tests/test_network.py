@@ -15,7 +15,7 @@ from core.network_interface import (
     AdapterConfig,
     NetworkInterfaceProvider,
     is_virtual_adapter,
-    parse_windows_adapter_json,
+    parse_registry_values,
 )
 from core.network_manager import NetworkManager, interface_score
 from core.oui_database import OuiDatabase
@@ -53,24 +53,42 @@ def _static_provider(
 
 
 # --------------------------------------------------------------------- provider
-def test_windows_adapter_json_parsing_handles_single_object_and_nulls() -> None:
-    payload = (
-        '[{"ipv4":["192.168.10.232","10.0.0.5"],"gateway":["192.168.10.1",null],'
-        '"dns":["192.168.10.1","fec0::1","8.8.8.8"],"description":"Intel Wi-Fi"},'
-        '{"ipv4":["10.6.7.1"],"gateway":[null],"dns":["10.6.7.2"],"description":"SocksTunnel Tunnel"}]'
+def test_registry_adapter_config_parsing_handles_dhcp_static_and_empty_values() -> None:
+    dhcp = parse_registry_values(
+        {
+            "DhcpIPAddress": "192.168.10.232",
+            "IPAddress": ["169.254.1.1"],
+            "DhcpDefaultGateway": ["192.168.10.1", "0.0.0.0"],
+            "DhcpNameServer": "192.168.10.1 8.8.8.8",
+            "NameServer": "",
+        },
+        "Intel Wi-Fi",
     )
-    configs = parse_windows_adapter_json(payload)
-    assert set(configs) == {"192.168.10.232", "10.0.0.5", "10.6.7.1"}
-    assert configs["192.168.10.232"].gateway == "192.168.10.1"
-    assert configs["192.168.10.232"].dns_servers == ("192.168.10.1", "8.8.8.8")
-    assert configs["10.6.7.1"].gateway is None
-    single = parse_windows_adapter_json(
-        '{"ipv4":["192.168.1.5"],"gateway":"192.168.1.1","dns":"1.1.1.1","description":"Ethernet"}'
+    assert set(dhcp) == {"192.168.10.232"}
+    assert dhcp["192.168.10.232"].gateway == "192.168.10.1"
+    assert dhcp["192.168.10.232"].dns_servers == ("192.168.10.1", "8.8.8.8")
+    assert dhcp["192.168.10.232"].description == "Intel Wi-Fi"
+
+    static = parse_registry_values(
+        {
+            "DhcpIPAddress": "0.0.0.0",
+            "IPAddress": ["10.0.0.5", "10.0.0.6"],
+            "DefaultGateway": ["10.0.0.1", ""],
+            "NameServer": "1.1.1.1, fec0::1",
+        },
+        "Ethernet",
     )
-    assert single["192.168.1.5"].gateway == "192.168.1.1"
-    assert parse_windows_adapter_json("") == {}
-    assert parse_windows_adapter_json("not json") == {}
-    assert parse_windows_adapter_json("[]") == {}
+    assert set(static) == {"10.0.0.5", "10.0.0.6"}
+    assert static["10.0.0.5"].gateway == "10.0.0.1"
+    assert static["10.0.0.5"].dns_servers == ("1.1.1.1",)
+
+    no_gateway = parse_registry_values({"IPAddress": "192.168.1.5", "DefaultGateway": ["", "0.0.0.0"]})
+    assert no_gateway["192.168.1.5"].gateway is None
+    assert no_gateway["192.168.1.5"].dns_servers == ()
+    assert parse_registry_values({}) == {}
+    assert parse_registry_values({"DhcpIPAddress": "not-an-ip"}) == {}
+    # Ветка только с DNS-сервером (без IPv4-адреса) не создаёт фиктивный интерфейс.
+    assert parse_registry_values({"NameServer": "10.6.7.2"}) == {}
 
 
 @pytest.mark.parametrize(
@@ -82,6 +100,8 @@ def test_windows_adapter_json_parsing_handles_single_object_and_nulls() -> None:
         ("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", True),
         ("VPN", "WireGuard Tunnel", True),
         ("Беспроводная сеть 2", "Microsoft Wi-Fi Direct Virtual Adapter", True),
+        ("Подключение по локальной сети* 1", "Microsoft Wi-Fi Direct Virtual Adapter #2", True),
+        ("Ethernet 2", "Realtek USB GbE Family Controller", False),
         ("Tailscale", "", True),
         ("Local Area Connection", "TAP-Windows Adapter V9", True),
         ("Bluetooth", "Bluetooth Device (Personal Area Network)", True),

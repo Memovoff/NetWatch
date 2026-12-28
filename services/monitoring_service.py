@@ -24,7 +24,7 @@ from app.timeutil import utcnow
 from core.event_manager import EventManager
 from core.network_manager import NetworkManager
 from core.oui_database import OuiDatabase
-from core.probes import SystemPingProbe, TcpConnectProbe
+from core.probes import SystemPingProbe, TcpConnectProbe, tcp_connections_are_intercepted
 from core.scanner import NetworkScanner
 from database.connection import Database
 from database.models import DeviceEvent
@@ -61,6 +61,7 @@ def _check_one_host(
     tcp_probe: TcpConnectProbe,
     ping_timeout: float,
     cancel_event: threading.Event,
+    allow_tcp: bool = True,
 ) -> tuple[bool, float | None, str] | None:
     if cancel_event.is_set():
         return None
@@ -73,6 +74,8 @@ def _check_one_host(
         return True, ping_result.response_time_ms, "icmp"
     if cancel_event.is_set():
         return None
+    if not allow_tcp:
+        return False, None, "icmp"
     try:
         tcp_result: TcpOutcome = tcp_probe.probe_ports(
             ip_address, MONITOR_TCP_PORTS, TCP_MONITOR_TIMEOUT, cancel_event
@@ -96,11 +99,24 @@ def run_monitor_cycle(
     tcp_probe: TcpConnectProbe,
     cancel_event: threading.Event,
     discovery_due: bool,
+    tcp_intercepted_check: Callable[[], bool] | None = None,
 ) -> MonitorCycleOutcome:
     started_wall = utcnow()
     started = time.perf_counter()
     warnings: list[str] = []
     events: list[DeviceEvent] = []
+    detector = tcp_intercepted_check or tcp_connections_are_intercepted
+    try:
+        tcp_intercepted = bool(detector())
+    except Exception as exc:  # детектор прокси не должен срывать цикл мониторинга
+        logger.debug("TCP interception check failed: %s", exc)
+        tcp_intercepted = False
+    allow_tcp = not tcp_intercepted
+    if tcp_intercepted:
+        warnings.append(
+            "TCP-проверки отключены: обнаружен прозрачный прокси/VPN, который принимает "
+            "соединения к произвольным адресам и делает TCP-результаты недостоверными."
+        )
 
     with db.session() as session:
         snapshot = [
@@ -121,6 +137,7 @@ def run_monitor_cycle(
                     tcp_probe,
                     config.scan_ping_timeout,
                     cancel_event,
+                    allow_tcp,
                 ): device_id
                 for device_id, ip in snapshot
             }
@@ -260,6 +277,7 @@ class _MonitorWorker(QRunnable):
         tcp_probe: TcpConnectProbe,
         cancel_event: threading.Event,
         discovery_due: bool,
+        tcp_intercepted_check: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(True)
@@ -273,6 +291,7 @@ class _MonitorWorker(QRunnable):
         self._tcp_probe = tcp_probe
         self._cancel = cancel_event
         self._discovery_due = discovery_due
+        self._tcp_intercepted_check = tcp_intercepted_check
 
     @Slot()
     def run(self) -> None:
@@ -287,6 +306,7 @@ class _MonitorWorker(QRunnable):
                 tcp_probe=self._tcp_probe,
                 cancel_event=self._cancel,
                 discovery_due=self._discovery_due,
+                tcp_intercepted_check=self._tcp_intercepted_check,
             )
         except Exception:
             logger.exception("Monitoring cycle failed")
@@ -315,6 +335,7 @@ class MonitoringService(QObject):
         scan_busy_check: Callable[[], bool] | None = None,
         ping_probe: SystemPingProbe | None = None,
         tcp_probe: TcpConnectProbe | None = None,
+        tcp_intercepted_check: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self._config = config
@@ -326,6 +347,7 @@ class MonitoringService(QObject):
         self._scan_busy_check = scan_busy_check
         self._ping_probe = ping_probe or SystemPingProbe(config.scan_ping_timeout)
         self._tcp_probe = tcp_probe or TcpConnectProbe(TCP_MONITOR_TIMEOUT)
+        self._tcp_intercepted_check = tcp_intercepted_check or tcp_connections_are_intercepted
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_timeout)
         self._pool = QThreadPool(self)
@@ -406,6 +428,7 @@ class MonitoringService(QObject):
             tcp_probe=self._tcp_probe,
             cancel_event=cancel_event,
             discovery_due=discovery_due,
+            tcp_intercepted_check=self._tcp_intercepted_check,
         )
         worker.signals.finished.connect(self._on_worker_finished)
         worker.signals.failed.connect(self._on_worker_failed)

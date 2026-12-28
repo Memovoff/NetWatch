@@ -36,24 +36,35 @@ Only scan networks you own or are explicitly authorized to test.
 - **Network Scanner:** automatic interface, IP, mask, gateway and DNS detection; manual CIDR, range or
   single-address targets; fast ARP mode via Scapy/Npcap and extended ARP/ICMP/limited-TCP mode
   (ports 80, 443, 22, 445, 3389, 8080). Without Npcap it transparently falls back to ICMP discovery
-  plus OS ARP-table enrichment and tells the user. Hard limits: 1024 addresses per scan, 32 parallel
-  probes, per-request timeouts, service/multicast range rejection, explicit permission confirmation,
-  progress, live results and safe cancellation.
+  and then verifies candidates from the OS ARP table — including phones, TVs and IoT devices that
+  ignore ICMP — via the Windows `SendARP` API (up to 48 local-subnet candidates per scan; stale
+  entries are rejected). If a transparent proxy/VPN intercepts TCP (checked with control connections
+  to reserved TEST-NET addresses), TCP probes are disabled with a warning instead of reporting fake
+  open ports. Hard limits: 1024 addresses per scan, 32 parallel probes, per-request timeouts,
+  service/multicast range rejection, explicit permission confirmation, progress, live results and
+  safe cancellation.
 - **Devices:** catalog with local IEEE OUI vendor lookup (38,930 entries), hostname, inferred category,
   status, timestamps, response time and check method. Search across IP, MAC (with or without
   separators), hostname, vendor, custom name, category, tags and notes; status/category/vendor
   filters; sortable columns; editable name, category, tags, notes, favorite and trusted flags that
-  survive rescans; per-device diagnostics; CSV/JSON export of selected or all devices.
+  survive rescans; per-device diagnostics (TCP probes are skipped with a proxy/VPN warning when
+  interception is detected); CSV/JSON export of selected or all devices. On narrow windows the open
+  device panel takes the full page width and the table is hidden; the filter toolbar wraps into two
+  rows.
 - **Topology:** interactive `QGraphicsView` logical map with the gateway in the center and devices on
   elliptical rings; drag, zoom, pan, fit-to-view, category filter, hide unavailable devices, status
   colors and double-click navigation to the device catalog.
 - **Monitoring:** disabled by default; configurable intervals (5 s, 10 s, 30 s, 1 min, 5 min); ICMP and
-  limited TCP checks; “Not responding” after one miss and “Unavailable” only after consecutive
-  failures (default threshold 2); optional new-device discovery inside the last completed range (up to
-  256 addresses, at most once every 30 seconds).
+  limited TCP checks (TCP is skipped when a transparent proxy/VPN is detected); “Not responding”
+  after one miss and “Unavailable” only after consecutive failures (default threshold 2); optional
+  new-device discovery inside the last completed range (up to 256 addresses, at most once every
+  30 seconds).
 - **Diagnostics:** gateway and host ICMP checks, DNS server TCP/53 check, domain resolution, TCP
   connect to host/port; each result includes duration, explanation and a possible cause without
-  overconfident conclusions.
+  overconfident conclusions. Under a transparent proxy/VPN, TCP-based checks return an explicit
+  warning instead of misleading success/failure, while ICMP and domain resolution keep working.
+  Pages and scroll areas adapt to small windows and high DPI: columns stack, inputs keep a minimum
+  height, and wrapped labels recalculate their height without overlapping.
 - **History:** device events, scan sessions and diagnostic runs with period, device, event type and
   status filters; confirmed history clearing that keeps the device catalog; automatic retention
   pruning (7–365 days).
@@ -64,8 +75,9 @@ Only scan networks you own or are explicitly authorized to test.
 
 ## Screenshots
 
-All screenshots were captured from a real NetWatch 1.0.0 run on Windows 11 scanning a real local
-network — no demo data is used. Results depend on your network.
+The screenshots show the NetWatch 1.0.0 interface on Windows 11 (including the adaptive layouts and
+updated pages). A demo set of devices and check results is used for illustration; real results
+depend on your network.
 
 | Dashboard | Scan in progress |
 |---|---|
@@ -93,8 +105,8 @@ More images (devices, history diagnostics, settings, dark devices) are available
 | Language | Python 3.12+ |
 | GUI | PySide6 (Qt 6), custom widgets, token-driven QSS theme |
 | Storage | SQLite (WAL, `BEGIN IMMEDIATE`), SQLAlchemy 2.x, versioned migrations |
-| Network probes | Scapy ARP (optional Npcap), OS `ping`/`arp` without `shell=True`, TCP sockets |
-| System info | psutil, read-only PowerShell `Get-NetIPConfiguration` |
+| Network probes | Scapy ARP (optional Npcap), OS `ping`/`arp` without `shell=True`, Windows `SendARP` candidate verification, TCP sockets |
+| System info | psutil, Windows registry (`winreg`) for IP/gateway/DNS — no PowerShell process is spawned |
 | Charts | PyQtGraph |
 | Topology | QGraphicsView / QGraphicsScene |
 | Configuration | pydantic-settings + `settings` table |
@@ -148,11 +160,16 @@ python -m pip_audit -r requirements.txt
 python -m pytest --cov --cov-report=term-missing
 ```
 
-Status at the 1.0.0 release (Windows 11 x64, Python 3.12.10): **209 tests passing**, ~**88%** line
-coverage; Ruff and mypy (strict, 65 files) clean; Bandit clean; no known vulnerabilities reported by
-pip-audit; PyInstaller build and launch smoke test passed. Network tests use isolated probe doubles
-and never contact real networks. See [docs/AUDIT.md](docs/AUDIT.md) for scope, method and residual
-risks.
+Status after the 1.0.0 post-release fixes (Windows 11 x64, Python 3.12.10): **227 tests passing**,
+~**88%** line coverage; Ruff and mypy (strict, 65 files) clean; Bandit clean; no known
+vulnerabilities reported by pip-audit for runtime requirements; the PyInstaller build and launch
+smoke test passed. Network tests use isolated probe doubles and never contact real networks. Added
+tests cover the transparent proxy/VPN guard, ARP-table candidates and `SendARP`, and adaptive
+layout/wrapping regressions. Measured on the development machine: registry interface discovery takes
+~37 ms on the first call and ~0.01 ms cached (previously PowerShell `Get-NetIPConfiguration` took
+~7.5 s and froze the UI); page switches take 8–65 ms; a real `/24` fast scan without Npcap takes
+~8 s; an extended scan behind a transparent proxy performs no TCP probes and creates no fake devices.
+See [docs/AUDIT.md](docs/AUDIT.md) for scope, method and residual risks.
 
 ## Architecture
 
@@ -185,19 +202,28 @@ scripts/    build, icon generation, OUI update
 - No telemetry or external data transfer: network requests go only to targets you choose and the DNS
   resolvers configured in Windows; the only download scenario is the manual HTTPS OUI update script,
   which is not part of the runtime application.
-- System utilities are invoked with argument lists, `shell=False`, fixed executable names and
-  timeouts; user input is never interpolated into commands.
+- System utilities (`ping.exe`, `arp.exe`) are invoked with argument lists, `shell=False`, fixed
+  executable names and timeouts; user input is never interpolated into commands. Interface
+  parameters are read directly from the Windows registry (`winreg`) without spawning PowerShell;
+  `SendARP` is called only for ARP-table candidates in the local subnet (at most 48 per scan).
+  Transparent-proxy detection uses only control TCP connections to reserved TEST-NET (RFC 5737)
+  addresses with no data sent.
 - Untrusted strings are rendered as plain text (`QLabel` PlainText) and escaped in tooltips.
 - See [SECURITY.md](SECURITY.md) and [docs/AUDIT.md](docs/AUDIT.md).
 
 ## Known limitations
 
 - IPv4 only; IPv6 is not supported.
-- Full ARP scanning requires Npcap; without it ICMP + OS ARP table is used.
+- Full ARP scanning requires Npcap; without it ICMP plus the OS ARP table with point `SendARP`
+  verification of candidates is used. A device that ignores ICMP and is not yet present in the OS
+  ARP table may be missed until traffic is exchanged with it.
+- In an environment where a transparent proxy/VPN intercepts TCP, TCP discovery and TCP diagnostics
+  are disabled with a warning; results then rely on ICMP and ARP.
 - Device type inference is a conservative heuristic and is labeled as a guess in the UI.
 - UI is Russian-only in 1.0.0; English localization is planned.
 - Monitoring auto-discovery is limited to the last completed range of up to 256 addresses.
-- The DNS server check uses TCP/53; use domain resolution for the final conclusion.
+- The DNS server check uses TCP/53; behind a transparent proxy it returns a proxy/VPN warning. Use
+  domain resolution for the final conclusion.
 - Tested on Windows 11 x64; Windows 10 and a clean VM without Python need separate verification.
 - No tray icon, autostart or Windows service.
 

@@ -82,8 +82,14 @@ def _center_window(window: MainWindow) -> None:
     if screen is None:
         return
     available = screen.availableGeometry()
-    target_width = min(window.width(), max(1200, available.width() - 40))
-    target_height = min(window.height(), max(800, available.height() - 60))
+    # На экранах с масштабированием 125–150% логический размер рабочего стола может быть
+    # меньше минимального размера окна. Не позволяем окну вылезать за пределы экрана.
+    min_width = min(window.minimumWidth(), max(1, available.width()))
+    min_height = min(window.minimumHeight(), max(1, available.height()))
+    if min_width != window.minimumWidth() or min_height != window.minimumHeight():
+        window.setMinimumSize(min_width, min_height)
+    target_width = min(window.width(), max(min_width, available.width() - 40))
+    target_height = min(window.height(), max(min_height, available.height() - 60))
     if target_width != window.width() or target_height != window.height():
         window.resize(target_width, target_height)
     frame = window.frameGeometry()

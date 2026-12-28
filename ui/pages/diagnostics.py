@@ -7,7 +7,9 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -35,6 +37,7 @@ from ui.components.common import (
     IconTile,
     InfoRow,
     PageHeader,
+    WrappingLabel,
     make_card,
     make_divider,
     make_label,
@@ -49,6 +52,8 @@ if TYPE_CHECKING:
     from app.application import AppContext
 
 logger = logging.getLogger(__name__)
+
+_STACK_BREAKPOINT = 980
 
 
 class _ResultItem(QWidget):
@@ -82,13 +87,7 @@ class _ResultItem(QWidget):
         )
         check_label.setStyleSheet("font-size: 13px; font-weight: 600;")
         top.addWidget(check_label)
-        target_text = result.target
-        if target_text and target_text != "—":
-            target = make_label(target_text, "caption")
-            target.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            top.addWidget(target, 1)
-        else:
-            top.addStretch(1)
+        top.addStretch(1)
         status_label = QLabel(DIAGNOSTIC_STATUS_LABELS.get(status, status))
         status_label.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
         top.addWidget(status_label)
@@ -97,17 +96,19 @@ class _ResultItem(QWidget):
         duration.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         top.addWidget(duration)
         body.addLayout(top)
-        summary = make_label(result.summary, "value")
-        summary.setWordWrap(True)
+        target_text = result.target
+        if target_text and target_text != "—":
+            target = WrappingLabel(target_text, "caption")
+            target.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            body.addWidget(target)
+        summary = WrappingLabel(result.summary, "value")
         summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         body.addWidget(summary)
-        explanation = make_label(result.explanation, "caption")
-        explanation.setWordWrap(True)
+        explanation = WrappingLabel(result.explanation, "caption")
         body.addWidget(explanation)
         cause_text = result.possible_cause
         if cause_text:
-            cause = make_label(f"Возможная причина: {cause_text}", "caption")
-            cause.setWordWrap(True)
+            cause = WrappingLabel(f"Возможная причина: {cause_text}", "caption")
             cause.setStyleSheet(f"color: {tokens.text_secondary}; font-size: 12px;")
             body.addWidget(cause)
         layout.addLayout(body, 1)
@@ -125,9 +126,20 @@ class DiagnosticsPage(QWidget):
         self._action_buttons: list[QPushButton] = []
         self._results: list[DiagnosticResult | DiagnosticRun] = []
 
+        self._narrow = False
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 24)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.page_scroll = QScrollArea()
+        self.page_scroll.setWidgetResizable(True)
+        self.page_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        page_content = QWidget()
+        body = QVBoxLayout(page_content)
+        body.setContentsMargins(28, 22, 28, 24)
+        body.setSpacing(12)
+        self.page_scroll.setWidget(page_content)
+        root.addWidget(self.page_scroll)
 
         self.header = PageHeader(
             "Диагностика сети",
@@ -143,20 +155,22 @@ class DiagnosticsPage(QWidget):
         self.run_all_button = QPushButton("Проверить всё")
         self.run_all_button.setProperty("variant", "primary")
         self.run_all_button.setIconSize(QSize(15, 15))
+        self.run_all_button.setMinimumHeight(36)
         self.run_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.run_all_button.clicked.connect(self._on_run_all)
         self.header.add_action(self.refresh_button)
         self.header.add_action(self.run_all_button)
-        root.addWidget(self.header)
+        body.addWidget(self.header)
 
         self.page_banner = Banner("info", "", tokens=self._tokens)
-        root.addWidget(self.page_banner)
-
-        columns = QHBoxLayout()
-        columns.setSpacing(14)
+        body.addWidget(self.page_banner)
 
         # ------------------------------------------------------------ left column
-        left = QVBoxLayout()
+        self.columns_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.columns_layout.setSpacing(14)
+        self._left_column = QWidget()
+        left = QVBoxLayout(self._left_column)
+        left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(14)
 
         checks_card = make_card()
@@ -166,13 +180,14 @@ class DiagnosticsPage(QWidget):
         checks_layout.addWidget(make_label("Проверки подключения", "cardTitle"))
 
         # Шлюз
-        self.gateway_caption = make_label("Шлюз не определён", "caption")
+        self.gateway_caption = WrappingLabel("Шлюз не определён", "caption")
         self.gateway_button = self._make_check_button("Проверить")
         self.gateway_button.clicked.connect(self._on_check_gateway)
         self._add_simple_block(checks_layout, "Шлюз по умолчанию", self.gateway_caption, self.gateway_button)
 
         # Узел
         self.host_edit = QLineEdit()
+        self.host_edit.setMinimumHeight(36)
         self.host_edit.setPlaceholderText("Например, 192.168.1.10")
         self.host_edit.setMaxLength(15)
         self.host_edit.returnPressed.connect(self._on_check_host)
@@ -188,13 +203,14 @@ class DiagnosticsPage(QWidget):
         )
 
         # DNS-серверы
-        self.dns_caption = make_label("DNS-серверы не определены", "caption")
+        self.dns_caption = WrappingLabel("DNS-серверы не определены", "caption")
         self.dns_button = self._make_check_button("Проверить")
         self.dns_button.clicked.connect(self._on_check_dns)
         self._add_simple_block(checks_layout, "DNS-серверы", self.dns_caption, self.dns_button, divider=True)
 
         # Доменное имя
         self.domain_edit = QLineEdit(DEFAULT_DNS_CHECK_DOMAIN)
+        self.domain_edit.setMinimumHeight(36)
         self.domain_edit.setPlaceholderText("Например, example.com")
         self.domain_edit.setMaxLength(253)
         self.domain_edit.returnPressed.connect(self._on_resolve_domain)
@@ -211,11 +227,13 @@ class DiagnosticsPage(QWidget):
 
         # TCP
         self.tcp_host_edit = QLineEdit()
+        self.tcp_host_edit.setMinimumHeight(36)
         self.tcp_host_edit.setPlaceholderText("IP-адрес или домен")
         self.tcp_host_edit.setMaxLength(253)
         self.tcp_host_edit.returnPressed.connect(self._on_check_tcp)
         self.tcp_host_edit.textChanged.connect(lambda _text: set_property(self.tcp_host_edit, "error", False))
         self.tcp_port_edit = QLineEdit("443")
+        self.tcp_port_edit.setMinimumHeight(36)
         self.tcp_port_edit.setPlaceholderText("Порт")
         self.tcp_port_edit.setFixedWidth(78)
         self.tcp_port_edit.setMaxLength(5)
@@ -258,12 +276,14 @@ class DiagnosticsPage(QWidget):
         self.results_stack.addWidget(self.results_scroll)
         self.results_stack.addWidget(self.results_state)
         results_layout.addWidget(self.results_stack, 1)
-        results_card.setMinimumHeight(190)
+        self.results_stack.setMinimumHeight(180)
+        results_card.setMinimumHeight(240)
         left.addWidget(results_card, 1)
-        columns.addLayout(left, 5)
 
         # ----------------------------------------------------------- right column
-        right = QVBoxLayout()
+        self._right_column = QWidget()
+        right = QVBoxLayout(self._right_column)
+        right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(14)
         params_card = make_card()
         params_layout = QVBoxLayout(params_card)
@@ -285,20 +305,17 @@ class DiagnosticsPage(QWidget):
             row.name_label.setFixedWidth(108)
             params_layout.addWidget(row)
         params_layout.addSpacing(6)
-        self.params_note = make_label("Данные активного сетевого интерфейса IPv4.", "caption")
-        self.params_note.setWordWrap(True)
+        self.params_note = WrappingLabel("Данные активного сетевого интерфейса IPv4.", "caption")
         params_layout.addWidget(self.params_note)
         right.addWidget(params_card)
         right.addStretch(1)
-        columns.addLayout(right, 4)
-        root.addLayout(columns, 1)
+        self.columns_layout.addWidget(self._left_column, 5)
+        self.columns_layout.addWidget(self._right_column, 4)
+        body.addLayout(self.columns_layout, 1)
 
         self._banner_timer = QTimer(self)
         self._banner_timer.setSingleShot(True)
         self._banner_timer.timeout.connect(self.page_banner.hide)
-        self._load_timer = QTimer(self)
-        self._load_timer.setSingleShot(True)
-        self._load_timer.timeout.connect(self._load_latest_results)
 
         context.diagnostics.busy_changed.connect(self._on_busy_changed)
         context.diagnostics.checks_finished.connect(self._on_checks_finished)
@@ -312,6 +329,7 @@ class DiagnosticsPage(QWidget):
         button.setProperty("variant", "secondary")
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setMinimumWidth(104)
+        button.setMinimumHeight(36)
         button.setAutoDefault(False)
         self._action_buttons.append(button)
         return button
@@ -336,7 +354,6 @@ class DiagnosticsPage(QWidget):
         text.setSpacing(1)
         title_label = make_label(title, "value")
         title_label.setStyleSheet("font-size: 13px; font-weight: 600;")
-        caption.setWordWrap(True)
         text.addWidget(title_label)
         text.addWidget(caption)
         row.addLayout(text, 1)
@@ -358,8 +375,7 @@ class DiagnosticsPage(QWidget):
         block_layout.setSpacing(5)
         title_label = make_label(title, "value")
         title_label.setStyleSheet("font-size: 13px; font-weight: 600;")
-        desc_label = make_label(description, "caption")
-        desc_label.setWordWrap(True)
+        desc_label = WrappingLabel(description, "caption")
         block_layout.addWidget(title_label)
         block_layout.addWidget(desc_label)
         row = QHBoxLayout()
@@ -385,16 +401,33 @@ class DiagnosticsPage(QWidget):
         self._render_results()
 
     # --------------------------------------------------------------- lifecycle
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_layout(event.size().width())
+
+    def _apply_responsive_layout(self, width: int) -> None:
+        narrow = width < _STACK_BREAKPOINT
+        if narrow == self._narrow:
+            return
+        self._narrow = narrow
+        if narrow:
+            self.columns_layout.setDirection(QBoxLayout.Direction.TopToBottom)
+            self.columns_layout.setStretch(0, 0)
+            self.columns_layout.setStretch(1, 0)
+        else:
+            self.columns_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+            self.columns_layout.setStretch(0, 5)
+            self.columns_layout.setStretch(1, 4)
+
     def on_show(self) -> None:
         if not self._loaded:
             self._loaded = True
             self._refresh_parameters(force=False)
             if not self._busy:
-                self._show_loading("Загрузка результатов…", "Читаем последние диагностические проверки.")
-                self._load_timer.start(0)
+                self._load_latest_results()
         elif not self._busy:
             self._refresh_parameters(force=False)
-            self._load_timer.start(0)
+            self._load_latest_results()
 
     def _show_loading(self, title: str = "Выполняется проверка…", description: str = "") -> None:
         self.results_state.set_state("loading", title, description)

@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QSize, QStandardPaths, Qt, QThreadPool, QTimer
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -28,7 +30,7 @@ from models.device import ScanMode
 from services.export_service import ExportSummary, ExportWorker
 from services.monitoring_service import MonitorCycleOutcome
 from ui.components.banner import Banner
-from ui.components.common import PageHeader, make_divider, make_label
+from ui.components.common import PageHeader, WrappingLabel, make_divider, make_label
 from ui.components.controls import SegmentedControl, ToggleSwitch
 from ui.formatting import database_size, format_interval, format_relative, format_size
 from ui.navigation import LogoMark
@@ -39,6 +41,8 @@ if TYPE_CHECKING:
     from app.application import AppContext
 
 logger = logging.getLogger(__name__)
+
+_STACK_BREAKPOINT = 1000
 
 
 class _SettingRow(QWidget):
@@ -58,13 +62,11 @@ class _SettingRow(QWidget):
         text_layout = QVBoxLayout()
         text_layout.setContentsMargins(0, 0, 0, 0)
         text_layout.setSpacing(2)
-        self.title_label = make_label(title, title_role)
+        self.title_label = WrappingLabel(title, title_role)
         self.title_label.setStyleSheet("font-size: 13px; font-weight: 600;")
-        self.title_label.setWordWrap(True)
         text_layout.addWidget(self.title_label)
         if description:
-            self.description_label = make_label(description, "caption")
-            self.description_label.setWordWrap(True)
+            self.description_label = WrappingLabel(description, "caption")
             text_layout.addWidget(self.description_label)
         layout.addLayout(text_layout, 1)
         self.control = control
@@ -83,8 +85,7 @@ class _SectionCard(QFrame):
         header.setSpacing(2)
         header.addWidget(make_label(title, "sectionTitle"))
         if subtitle:
-            subtitle_label = make_label(subtitle, "caption")
-            subtitle_label.setWordWrap(True)
+            subtitle_label = WrappingLabel(subtitle, "caption")
             header.addWidget(subtitle_label)
         self.layout_box.addLayout(header)
         self.layout_box.addSpacing(4)
@@ -111,6 +112,7 @@ class SettingsPage(QWidget):
         self._tokens = context.theme.tokens
         self._loaded = False
         self._syncing = False
+        self._narrow = False
         self._last_cycle_text = ""
         self._export_worker: ExportWorker | None = None
 
@@ -134,15 +136,15 @@ class SettingsPage(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget()
-        columns = QHBoxLayout(content)
-        columns.setContentsMargins(0, 2, 10, 12)
-        columns.setSpacing(14)
+        self._columns_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, content)
+        self._columns_layout.setContentsMargins(0, 2, 10, 12)
+        self._columns_layout.setSpacing(14)
         left = QVBoxLayout()
         left.setSpacing(14)
         right = QVBoxLayout()
         right.setSpacing(14)
-        columns.addLayout(left, 1)
-        columns.addLayout(right, 1)
+        self._columns_layout.addLayout(left, 1)
+        self._columns_layout.addLayout(right, 1)
         scroll.setWidget(content)
         root.addWidget(scroll, 1)
 
@@ -254,13 +256,12 @@ class SettingsPage(QWidget):
                 self.scan_mode_combo,
             )
         )
-        limits_note = make_label(
+        limits_note = WrappingLabel(
             "Ограничения безопасности: до 1024 адресов за сканирование, не более 32 параллельных "
             "проверок, тайм-ауты на каждый сетевой запрос. Быстрый режим работает только в пределах "
             "локальной подсети.",
             "caption",
         )
-        limits_note.setWordWrap(True)
         network.add_divider()
         network.add_widget(limits_note)
         left.addWidget(network)
@@ -271,8 +272,7 @@ class SettingsPage(QWidget):
             "Данные и хранение",
             "Всё хранится локально на этом компьютере и не передаётся сторонним серверам.",
         )
-        self.db_path_label = make_label("—", "caption")
-        self.db_path_label.setWordWrap(True)
+        self.db_path_label = WrappingLabel("—", "caption")
         self.db_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.db_path_label.setStyleSheet(
             "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;"
@@ -282,8 +282,7 @@ class SettingsPage(QWidget):
         data_card.add_widget(self.db_path_label)
         data_card.add_widget(self.db_size_label)
         data_card.add_divider()
-        self.oui_info_label = make_label("—", "secondary")
-        self.oui_info_label.setWordWrap(True)
+        self.oui_info_label = WrappingLabel("—", "secondary")
         self.oui_info_label.setStyleSheet("font-size: 12px;")
         data_card.add_widget(make_label("База производителей MAC (IEEE OUI)", "fieldLabel"))
         data_card.add_widget(self.oui_info_label)
@@ -298,12 +297,11 @@ class SettingsPage(QWidget):
         retention_text.setSpacing(2)
         retention_title = make_label("Срок хранения истории", "value")
         retention_title.setStyleSheet("font-size: 13px; font-weight: 600;")
-        retention_caption = make_label(
+        retention_caption = WrappingLabel(
             "Старые события, проверки, сеансы и результаты диагностики удаляются при запуске и "
             "изменении срока. Каталог устройств сохраняется.",
             "caption",
         )
-        retention_caption.setWordWrap(True)
         retention_text.addWidget(retention_title)
         retention_text.addWidget(retention_caption)
         retention_row.addLayout(retention_text, 1)
@@ -323,10 +321,9 @@ class SettingsPage(QWidget):
         export_text.setSpacing(2)
         export_title = make_label("Экспорт каталога устройств", "value")
         export_title.setStyleSheet("font-size: 13px; font-weight: 600;")
-        export_caption = make_label(
+        export_caption = WrappingLabel(
             "CSV (UTF-8 с BOM) или JSON. Экспортируются все устройства каталога.", "caption"
         )
-        export_caption.setWordWrap(True)
         export_text.addWidget(export_title)
         export_text.addWidget(export_caption)
         export_row.addLayout(export_text, 1)
@@ -359,19 +356,17 @@ class SettingsPage(QWidget):
         brand_row.addWidget(self.logo, 0, Qt.AlignmentFlag.AlignVCenter)
         brand_row.addLayout(brand_text, 1)
         about.layout_box.addLayout(brand_row)
-        description = make_label(
+        description = WrappingLabel(
             "Настольное приложение для обнаружения устройств, мониторинга доступности, "
             "визуализации топологии и диагностики локальных IPv4-сетей. Работает локально: "
             "сведения о сети не отправляются сторонним серверам.",
             "secondary",
         )
-        description.setWordWrap(True)
         about.add_widget(description)
-        tech = make_label(
+        tech = WrappingLabel(
             "Python 3.12 · PySide6 · SQLAlchemy · SQLite · Scapy · PyQtGraph · Pydantic Settings",
             "caption",
         )
-        tech.setWordWrap(True)
         about.add_widget(tech)
         about.add_divider()
         license_label = make_label("Лицензия MIT", "value")
@@ -413,6 +408,24 @@ class SettingsPage(QWidget):
         self._refresh_monitoring_status()
 
     # --------------------------------------------------------------- lifecycle
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_layout(event.size().width())
+
+    def _apply_responsive_layout(self, width: int) -> None:
+        narrow = width < _STACK_BREAKPOINT
+        if narrow == self._narrow:
+            return
+        self._narrow = narrow
+        if narrow:
+            self._columns_layout.setDirection(QBoxLayout.Direction.TopToBottom)
+            self._columns_layout.setStretch(0, 0)
+            self._columns_layout.setStretch(1, 0)
+        else:
+            self._columns_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+            self._columns_layout.setStretch(0, 1)
+            self._columns_layout.setStretch(1, 1)
+
     def on_show(self) -> None:
         self._loaded = True
         self._sync_controls()

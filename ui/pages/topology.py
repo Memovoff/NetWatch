@@ -15,6 +15,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QResizeEvent,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QStyleOptionGraphicsItem,
     QVBoxLayout,
@@ -255,7 +257,7 @@ class TopologyView(QGraphicsView):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setBackgroundBrush(Qt.BrushStyle.NoBrush)
         self.setStyleSheet("QGraphicsView { background: transparent; border: none; }")
-        self.setMinimumHeight(360)
+        self.setMinimumHeight(300)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def set_tokens(self, tokens: ThemeTokens) -> None:
@@ -386,14 +388,24 @@ class TopologyPage(QWidget):
         self._gateway_key: int | None = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 24)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.page_scroll = QScrollArea()
+        self.page_scroll.setWidgetResizable(True)
+        self.page_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        page_content = QWidget()
+        body = QVBoxLayout(page_content)
+        body.setContentsMargins(28, 22, 28, 24)
+        body.setSpacing(12)
+        self.page_scroll.setWidget(page_content)
+        root.addWidget(self.page_scroll)
         self.header = PageHeader(
             "Топология сети",
             "Логическая схема принадлежности устройств к сети. Перетаскивайте узлы, "
             "используйте колесо мыши для масштаба; двойной клик откроет устройство в каталоге.",
         )
-        root.addWidget(self.header)
+        body.addWidget(self.header)
 
         self.card = make_card()
         card_layout = QVBoxLayout(self.card)
@@ -401,24 +413,30 @@ class TopologyPage(QWidget):
         card_layout.setSpacing(0)
 
         toolbar = QWidget()
-        toolbar_layout = QHBoxLayout(toolbar)
-        toolbar_layout.setContentsMargins(14, 10, 14, 10)
-        toolbar_layout.setSpacing(10)
+        toolbar_layout = QVBoxLayout(toolbar)
+        toolbar_layout.setContentsMargins(14, 8, 14, 8)
+        toolbar_layout.setSpacing(6)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(10)
         self.category_filter = QComboBox()
         self.category_filter.addItem("Все категории", "all")
         for device_type in DeviceType:
             self.category_filter.addItem(TYPE_LABELS[device_type.value], device_type.value)
-        self.category_filter.setMinimumWidth(158)
+        self.category_filter.setMinimumWidth(140)
         self.category_filter.currentIndexChanged.connect(self._on_filter_changed)
-        toolbar_layout.addWidget(self.category_filter)
+        filter_row.addWidget(self.category_filter)
 
         self.hide_unavailable = QCheckBox("Скрывать недоступные")
         self.hide_unavailable.toggled.connect(self._on_filter_changed)
-        toolbar_layout.addWidget(self.hide_unavailable)
+        filter_row.addWidget(self.hide_unavailable)
+        filter_row.addStretch(1)
         self.count_label = make_label("", "caption")
-        toolbar_layout.addWidget(self.count_label)
-        toolbar_layout.addStretch(1)
+        filter_row.addWidget(self.count_label)
+        toolbar_layout.addLayout(filter_row)
 
+        zoom_row = QHBoxLayout()
+        zoom_row.setSpacing(6)
+        zoom_row.addStretch(1)
         self.zoom_out_button = QPushButton()
         self.zoom_out_button.setProperty("variant", "secondary")
         self.zoom_out_button.setToolTip("Уменьшить масштаб")
@@ -448,7 +466,8 @@ class TopologyPage(QWidget):
             self.fit_button,
             self.relayout_button,
         ):
-            toolbar_layout.addWidget(widget)
+            zoom_row.addWidget(widget)
+        toolbar_layout.addLayout(zoom_row)
         card_layout.addWidget(toolbar)
         card_layout.addWidget(make_divider())
 
@@ -484,7 +503,7 @@ class TopologyPage(QWidget):
         )
         footer_layout.addWidget(self.footer_note)
         card_layout.addWidget(footer)
-        root.addWidget(self.card, 1)
+        body.addWidget(self.card, 1)
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -514,6 +533,10 @@ class TopologyPage(QWidget):
             edge.set_tokens(tokens)
 
     # --------------------------------------------------------------- lifecycle
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self.footer_note.setVisible(event.size().width() >= 980)
+
     def on_show(self) -> None:
         if not self._loaded:
             self.state_view.set_state(

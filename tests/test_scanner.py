@@ -15,9 +15,12 @@ from core.probes import (
     SystemArpTableReader,
     SystemPingProbe,
     TcpConnectProbe,
+    WindowsSendArpProbe,
+    clear_tcp_proxy_cache,
     decode_console_output,
     parse_arp_table_output,
     parse_ping_rtt_ms,
+    tcp_connections_are_intercepted,
 )
 from core.scanner import NetworkScanner
 from models.device import ScanMode, ScanStatus
@@ -226,6 +229,9 @@ def _scanner(config, **kwargs) -> NetworkScanner:
         "tcp_probe": FakeTcpProbe(),
         "arp_table_reader": FakeArpTable(),
         "hostname_resolver": FakeHostnameResolver(),
+        # Тесты не должны зависеть от реального прокси и Windows SendARP.
+        "tcp_intercepted_check": lambda: False,
+        "arp_candidate_verifier": lambda _targets: {},
     }
     defaults.update(kwargs)
     return NetworkScanner(config, **defaults)
@@ -435,3 +441,246 @@ def test_arp_probe_property_reports_availability(config) -> None:
     assert _scanner(config, arp_available=lambda: True).arp_available is True
     assert _scanner(config, arp_available=lambda: False).arp_available is False
     assert _scanner(config, arp_available=lambda: (_ for _ in ()).throw(OSError("x"))).arp_available is False
+
+
+# ------------------------------------------------------ proxy/VPN TCP guard
+def test_tcp_proxy_detection_caches_and_can_be_forced(monkeypatch) -> None:
+    calls: list[tuple[str, int, float]] = []
+
+    def fake_connect(ip: str, port: int, timeout: float) -> int:
+        calls.append((ip, port, timeout))
+        return 0 if ip == "192.0.2.1" else errno.ETIMEDOUT
+
+    monkeypatch.setattr("core.probes.tcp_connect_once", fake_connect)
+    clear_tcp_proxy_cache()
+    try:
+        assert tcp_connections_are_intercepted() is True
+        assert calls == [("192.0.2.1", 80, 0.3)]
+        calls.clear()
+        # Повторный вызов в пределах TTL не выполняет новых подключений.
+        assert tcp_connections_are_intercepted() is True
+        assert calls == []
+        # force=True игнорирует кэш; при отсутствии перехвата проверяются оба адреса TEST-NET.
+        monkeypatch.setattr("core.probes.tcp_connect_once", lambda ip, port, timeout: errno.ETIMEDOUT)
+        assert tcp_connections_are_intercepted(force=True) is False
+        assert calls == []
+        clear_tcp_proxy_cache()
+        assert tcp_connections_are_intercepted() is False
+    finally:
+        clear_tcp_proxy_cache()
+
+
+def test_scan_marks_tcp_disabled_when_proxy_check_triggers_during_scan(config, monkeypatch) -> None:
+    calls: list[tuple[str, int, float]] = []
+
+    def fake_connect(ip: str, port: int, timeout: float) -> int:
+        calls.append((ip, port, timeout))
+        return 0 if ip == "192.0.2.1" else errno.ETIMEDOUT
+
+    monkeypatch.setattr("core.probes.tcp_connect_once", fake_connect)
+    clear_tcp_proxy_cache()
+    try:
+        tcp = FakeTcpProbe({"192.168.10.2"}, open_ports={"192.168.10.2": (80, 443)})
+        scanner = _scanner(
+            config,
+            arp_probe=FakeArpProbe(available=False),
+            ping_probe=FakePingProbe({"192.168.10.1"}),
+            tcp_probe=tcp,
+            arp_available=lambda: False,
+            tcp_intercepted_check=None,
+        )
+        scanner._tcp_intercepted_check = tcp_connections_are_intercepted
+        result = scanner.scan(make_request(("192.168.10.1", "192.168.10.2"), mode=ScanMode.EXTENDED))
+        assert tcp.calls == []
+        assert [(host.ip_address, host.discovery_method) for host in result.hosts] == [
+            ("192.168.10.1", "icmp")
+        ]
+        assert any("прокси/VPN" in warning for warning in result.warnings)
+        assert calls and calls[0][0] == "192.0.2.1"
+    finally:
+        clear_tcp_proxy_cache()
+
+
+def test_extended_scan_skips_tcp_when_proxy_detected(config) -> None:
+    targets = ("192.168.10.1", "192.168.10.2", "192.168.10.3")
+    tcp = FakeTcpProbe({"192.168.10.2", "192.168.10.3"}, open_ports={"192.168.10.2": (80, 443)})
+    scanner = _scanner(
+        config,
+        arp_probe=FakeArpProbe(available=False),
+        ping_probe=FakePingProbe({"192.168.10.1"}),
+        tcp_probe=tcp,
+        arp_available=lambda: False,
+        tcp_intercepted_check=lambda: True,
+    )
+    result = scanner.scan(make_request(targets, mode=ScanMode.EXTENDED))
+    assert result.status == ScanStatus.COMPLETED.value
+    assert [(host.ip_address, host.discovery_method) for host in result.hosts] == [("192.168.10.1", "icmp")]
+    assert tcp.calls == []
+    assert any("TCP-проверки отключены" in warning for warning in result.warnings)
+    assert any("прокси/VPN" in warning for warning in result.warnings)
+    assert result.arp_used is False
+
+
+# ------------------------------------------------- ARP-table candidate discovery
+def test_windows_sendarp_probe_verifies_candidates_and_filters_invalid() -> None:
+    calls: list[str] = []
+
+    def resolver(ip: str) -> tuple[int, str | None]:
+        calls.append(ip)
+        if ip == "192.168.10.5":
+            return 0, "aa-bb-cc-dd-ee-05"
+        if ip == "192.168.10.6":
+            return 67, None
+        if ip == "192.168.11.7":
+            return 0, "01:00:5e:00:00:fb"  # multicast-бит — не MAC устройства
+        if ip == "192.168.11.8":
+            return 0, "not-a-mac"
+        return 67, None
+
+    probe = WindowsSendArpProbe(resolver=resolver)
+    assert probe.is_available() is True
+    assert probe.verify(
+        [
+            "192.168.10.5",
+            "192.168.10.5",
+            "bad-ip",
+            "10.0.0.1",
+            "192.168.10.6",
+            "192.168.11.7",
+            "192.168.11.8",
+        ]
+    ) == {"192.168.10.5": "AA:BB:CC:DD:EE:05"}
+    assert sorted(calls) == [
+        "10.0.0.1",
+        "192.168.10.5",
+        "192.168.10.6",
+        "192.168.11.7",
+        "192.168.11.8",
+    ]
+    assert probe.verify([]) == {}
+
+    def flaky(ip: str) -> tuple[int, str | None]:
+        if ip == "192.168.11.9":
+            raise OSError("SendARP failed")
+        return 0, "AA:BB:CC:DD:EE:0A"
+
+    fallback = WindowsSendArpProbe(resolver=flaky)
+    assert fallback.verify(["192.168.11.9", "192.168.11.10"]) == {"192.168.11.10": "AA:BB:CC:DD:EE:0A"}
+    cancelled = threading.Event()
+    cancelled.set()
+    assert fallback.verify(["192.168.11.10"], cancel_event=cancelled) == {}
+
+    unavailable = WindowsSendArpProbe()
+    unavailable._iphlpapi = None
+    assert unavailable.is_available() is False
+    assert unavailable.verify(["192.168.11.10"]) == {}
+
+
+def test_fast_icmp_fallback_adds_verified_arp_table_devices(config) -> None:
+    targets = ("192.168.10.1", "192.168.10.2", "192.168.10.3", "192.168.10.4")
+    table = FakeArpTable(
+        {
+            "192.168.10.1": "d4-0d-ab-00-87-1c",
+            "192.168.10.2": "aa-bb-cc-dd-ee-02",
+            "192.168.10.3": "aa-bb-cc-dd-ee-03",
+            "192.168.10.99": "aa-bb-cc-dd-ee-99",
+        }
+    )
+    verified_calls: list[tuple[str, ...]] = []
+
+    def verifier(items) -> dict[str, str]:
+        verified_calls.append(tuple(items))
+        return {
+            "192.168.10.2": "aa-bb-cc-dd-ee-02",
+            "192.168.10.99": "aa-bb-cc-dd-ee-99",  # вне диапазона — должен игнорироваться
+        }
+
+    resolver = FakeHostnameResolver({"192.168.10.2": "phone.lan"})
+    scanner = _scanner(
+        config,
+        arp_probe=FakeArpProbe(available=False),
+        ping_probe=FakePingProbe({"192.168.10.1"}),
+        arp_table_reader=table,
+        arp_candidate_verifier=verifier,
+        hostname_resolver=resolver,
+        arp_available=lambda: False,
+    )
+    result = scanner.scan(make_request(targets, mode=ScanMode.FAST))
+    assert result.status == ScanStatus.COMPLETED.value
+    assert verified_calls == [("192.168.10.2", "192.168.10.3")]
+    by_ip = {host.ip_address: host for host in result.hosts}
+    assert set(by_ip) == {"192.168.10.1", "192.168.10.2"}
+    assert by_ip["192.168.10.1"].discovery_method == "icmp"
+    assert by_ip["192.168.10.1"].mac_address == "D4:0D:AB:00:87:1C"
+    phone = by_ip["192.168.10.2"]
+    assert phone.discovery_method == "arp" and phone.mac_address == "AA:BB:CC:DD:EE:02"
+    assert phone.response_time_ms is None and phone.hostname == "phone.lan"
+    assert table.calls == 1
+    assert sorted(resolver.calls) == ["192.168.10.1", "192.168.10.2"]
+
+
+def test_arp_candidates_rejected_or_failing_verifier_are_not_added(config) -> None:
+    targets = ("192.168.10.1", "192.168.10.2")
+    table = FakeArpTable({"192.168.10.1": "D4:0D:AB:00:87:1C", "192.168.10.2": "AA:BB:CC:DD:EE:02"})
+    rejected = _scanner(
+        config,
+        arp_probe=FakeArpProbe(available=False),
+        ping_probe=FakePingProbe({"192.168.10.1"}),
+        arp_table_reader=table,
+        arp_available=lambda: False,
+        arp_candidate_verifier=lambda _items: {},
+    )
+    result = rejected.scan(make_request(targets, mode=ScanMode.FAST))
+    assert [host.ip_address for host in result.hosts] == ["192.168.10.1"]
+
+    def broken(_items):
+        raise OSError("SendARP failed")
+
+    failing = _scanner(
+        config,
+        arp_probe=FakeArpProbe(available=False),
+        ping_probe=FakePingProbe({"192.168.10.1"}),
+        arp_table_reader=FakeArpTable(table.table),
+        arp_available=lambda: False,
+        arp_candidate_verifier=broken,
+    )
+    result2 = failing.scan(make_request(targets, mode=ScanMode.FAST))
+    assert result2.status == ScanStatus.COMPLETED.value
+    assert [host.ip_address for host in result2.hosts] == ["192.168.10.1"]
+
+
+def test_arp_table_extra_entries_ignored_when_arp_probe_works(config) -> None:
+    verifier_calls: list[tuple[str, ...]] = []
+    scanner = _scanner(
+        config,
+        arp_probe=FakeArpProbe({"192.168.10.1": "D4:0D:AB:00:87:1C"}, available=True),
+        arp_table_reader=FakeArpTable({"192.168.10.2": "AA:BB:CC:DD:EE:02"}),
+        arp_candidate_verifier=lambda items: verifier_calls.append(tuple(items)) or {},
+    )
+    result = scanner.scan(make_request(("192.168.10.1", "192.168.10.2"), mode=ScanMode.FAST))
+    assert result.arp_used is True
+    assert [host.ip_address for host in result.hosts] == ["192.168.10.1"]
+    assert verifier_calls == []
+
+
+def test_arp_candidate_verification_is_capped(config) -> None:
+    targets = tuple(f"192.168.10.{index}" for index in range(1, 61))
+    table = FakeArpTable({ip: f"AA:BB:CC:DD:EE:{index:02X}" for index, ip in enumerate(targets, start=1)})
+    verified_calls: list[tuple[str, ...]] = []
+
+    def verifier(items) -> dict[str, str]:
+        verified_calls.append(tuple(items))
+        return {}
+
+    scanner = _scanner(
+        config,
+        arp_probe=FakeArpProbe(available=False),
+        ping_probe=FakePingProbe(),
+        arp_table_reader=table,
+        arp_available=lambda: False,
+        arp_candidate_verifier=verifier,
+    )
+    scanner.scan(make_request(targets, mode=ScanMode.FAST))
+    assert len(verified_calls) == 1
+    assert len(verified_calls[0]) == 48
+    assert verified_calls[0][0] == "192.168.10.1" and verified_calls[0][-1] == "192.168.10.48"

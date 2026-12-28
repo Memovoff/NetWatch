@@ -7,7 +7,9 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -124,6 +126,7 @@ class DashboardPage(QWidget):
         self._context = context
         self._tokens = context.theme.tokens
         self._loaded = False
+        self._narrow = False
         self._last_preferences: AppPreferences = context.preferences
         self._recent_devices: list[DeviceListItem] = []
         self._device_names: dict[int, str] = {}
@@ -253,8 +256,8 @@ class DashboardPage(QWidget):
         analytics_layout.setContentsMargins(0, 0, 0, 0)
         analytics_layout.setSpacing(16)
 
-        middle = QHBoxLayout()
-        middle.setSpacing(14)
+        self._middle_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._middle_layout.setSpacing(14)
         chart_card = make_card()
         chart_card.setFixedHeight(322)
         chart_layout = QVBoxLayout(chart_card)
@@ -269,7 +272,7 @@ class DashboardPage(QWidget):
         chart_layout.addLayout(chart_header)
         self.chart = ActiveDevicesChart(self._tokens)
         chart_layout.addWidget(self.chart, 1)
-        middle.addWidget(chart_card, 5)
+        self._middle_layout.addWidget(chart_card, 5)
 
         network_card = make_card()
         network_layout = QVBoxLayout(network_card)
@@ -288,11 +291,11 @@ class DashboardPage(QWidget):
         for row in self.network_rows.values():
             network_layout.addWidget(row)
         network_layout.addStretch(1)
-        middle.addWidget(network_card, 3)
-        analytics_layout.addLayout(middle)
+        self._middle_layout.addWidget(network_card, 3)
+        analytics_layout.addLayout(self._middle_layout)
 
-        bottom = QHBoxLayout()
-        bottom.setSpacing(14)
+        self._bottom_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._bottom_layout.setSpacing(14)
 
         devices_card = make_card()
         devices_layout = QVBoxLayout(devices_card)
@@ -311,7 +314,7 @@ class DashboardPage(QWidget):
         self.recent_devices_layout.setSpacing(0)
         devices_layout.addLayout(self.recent_devices_layout)
         devices_layout.addStretch(1)
-        bottom.addWidget(devices_card, 1)
+        self._bottom_layout.addWidget(devices_card, 1)
 
         events_card = make_card()
         events_layout = QVBoxLayout(events_card)
@@ -330,13 +333,35 @@ class DashboardPage(QWidget):
         self.events_layout.setSpacing(9)
         events_layout.addLayout(self.events_layout)
         events_layout.addStretch(1)
-        bottom.addWidget(events_card, 1)
-        analytics_layout.addLayout(bottom)
+        self._bottom_layout.addWidget(events_card, 1)
+        analytics_layout.addLayout(self._bottom_layout)
         layout.addWidget(self.analytics)
         layout.addStretch(1)
         return content
 
     # --------------------------------------------------------------- lifecycle
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_layout(event.size().width())
+
+    def _apply_responsive_layout(self, width: int) -> None:
+        narrow = width < 940
+        if narrow == self._narrow:
+            return
+        self._narrow = narrow
+        if narrow:
+            for layout in (self._middle_layout, self._bottom_layout):
+                layout.setDirection(QBoxLayout.Direction.TopToBottom)
+                layout.setStretch(0, 0)
+                layout.setStretch(1, 0)
+        else:
+            self._middle_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+            self._middle_layout.setStretch(0, 5)
+            self._middle_layout.setStretch(1, 3)
+            self._bottom_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+            self._bottom_layout.setStretch(0, 1)
+            self._bottom_layout.setStretch(1, 1)
+
     def on_show(self) -> None:
         if not self._loaded:
             self.stack.setCurrentWidget(self.loading_view)

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QTimer
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
-    QGraphicsOpacityEffect,
     QHBoxLayout,
     QMainWindow,
     QStackedWidget,
@@ -33,11 +32,9 @@ class MainWindow(QMainWindow):
         self._context = context
         self._tokens = context.theme.tokens
         self._current_key = "dashboard"
-        self._animation: QPropertyAnimation | None = None
-        self._animated_page: QWidget | None = None
 
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(1200, 800)
+        self.setMinimumSize(960, 600)
         self.resize(1400, 900)
         self._apply_window_icon(self._tokens)
 
@@ -92,43 +89,11 @@ class MainWindow(QMainWindow):
             if key == "devices" and isinstance(payload, int) and hasattr(page, "select_device"):
                 page.select_device(payload)
             return
-        self._finish_animation()
         self._current_key = key
         self.sidebar.set_active(key)
         self.stack.setCurrentWidget(page)
         if hasattr(page, "on_show"):
             page.on_show()
-        if key != "topology":
-            # QGraphicsOpacityEffect конфликтует с QGraphicsView при снятии эффекта.
-            self._animate_in(page)
-
-    def _animate_in(self, page: QWidget) -> None:
-        duration = self._context.theme.duration(160)
-        if duration <= 0:
-            return
-        effect = QGraphicsOpacityEffect(page)
-        effect.setOpacity(0.0)
-        page.setGraphicsEffect(effect)
-        animation = QPropertyAnimation(effect, b"opacity", self)
-        animation.setDuration(duration)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        animation.finished.connect(self._finish_animation)
-        self._animation = animation
-        self._animated_page = page
-        animation.start()
-
-    def _finish_animation(self) -> None:
-        if self._animation is not None:
-            animation = self._animation
-            self._animation = None
-            animation.stop()
-            animation.deleteLater()
-        if self._animated_page is not None:
-            page = self._animated_page
-            self._animated_page = None
-            page.setGraphicsEffect(None)  # type: ignore[arg-type]
 
     def _on_theme_changed(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
@@ -150,7 +115,6 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._context.scanning.cancel()
-        self._finish_animation()
         self._context.stop_workers()
         devices_page = self.pages.get("devices")
         if isinstance(devices_page, DevicesPage):
